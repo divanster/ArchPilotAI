@@ -14,6 +14,7 @@ import {
   type ChecklistView,
   type PlanTask,
 } from "./api";
+import { stopLabel } from "./stopReasons";
 
 const POLL_MS = 1500;
 
@@ -47,7 +48,7 @@ function StepStatus({ step }: { step: ChecklistStep }) {
         ? ` · ${step.checks.finding_total} finding(s)`
         : ""}
       {step.run?.stop_reason && step.run.status !== "finished"
-        ? ` · ${step.run.stop_reason}`
+        ? ` · ${stopLabel(step.run.stop_reason)}`
         : ""}
       {step.run?.resumed_from_run_id ? " · resumed" : ""}
       {step.resumable ? " · checkpoint saved" : ""}

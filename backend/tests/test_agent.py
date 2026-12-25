@@ -375,6 +375,36 @@ def test_different_errors_or_a_success_reset_the_repeat_count(
     assert run["status"] == "finished"
 
 
+def test_reading_the_same_unchanged_file_twice_in_a_row_returns_a_note(
+    client: TestClient, world: World
+) -> None:
+    run, provider = play(
+        client,
+        world,
+        [
+            write("src/r.py", "a = 1\n"),
+            action("read_file", path="src/r.py"),
+            action("read_file", path="src/r.py"),  # in a row, unchanged: a note
+            action("edit_file", path="src/r.py", search="a = 1", replace="a = 2"),
+            action("read_file", path="src/r.py"),  # changed since: the content
+            action("list_files"),
+            action("read_file", path="src/r.py"),  # not in a row: the content
+            finish(),
+        ],
+    )
+    assert run["status"] == "finished", run
+    summaries = [s["result_summary"] for s in run["steps"] if s["action"] == "read_file"]
+    assert summaries == [
+        "read 1 line(s)",
+        "already read, unchanged",
+        "read 1 line(s)",
+        "read 1 line(s)",
+    ]
+    after_repeat = provider.requests[3].prompt
+    assert "Already read, unchanged: you read these lines in the previous step" in after_repeat
+    assert '\\"unchanged\\": true' in after_repeat
+
+
 def test_user_stop_between_steps(client: TestClient, engine: Engine, world: World) -> None:
     class StopAfterFirst(FakeLLMProvider):
         def generate(self, request: LLMRequest) -> LLMResponse:

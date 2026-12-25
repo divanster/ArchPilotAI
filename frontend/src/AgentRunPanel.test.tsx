@@ -238,8 +238,23 @@ describe("AgentRunPanel", () => {
     });
     expect(await screen.findByText("no_match")).toBeTruthy();
     expect(screen.getByText(/stopped/)).toBeTruthy();
-    expect(screen.getByText(/step_limit/)).toBeTruthy();
+    expect(screen.getByText(/agent step limit reached/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Open patch" })).toBeNull();
+  });
+
+  it("labels the CI iteration limit apart from the agent step limit", async () => {
+    setup((url, init) => {
+      if (init?.method === "POST") return json(run(), 202);
+      if (url.endsWith("/agent-runs")) return json([]);
+      return json(run({ status: "stopped", stop_reason: "ci_iteration_limit" }));
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Run agent" }));
+    expect(await screen.findByText("running")).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(await screen.findByText(/CI iteration limit reached/)).toBeTruthy();
+    expect(screen.queryByText(/step limit/)).toBeNull();
   });
 
   it("reports a refused start (gate) without starting", async () => {

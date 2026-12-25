@@ -31,15 +31,9 @@ import {
 } from "./api";
 import AgentSkillSettings from "./AgentSkillSettings";
 import { useAdvanced } from "./advanced";
+import { stopLabel } from "./stopReasons";
 
 const POLL_MS = 1500;
-
-const STOP_LABELS: Record<string, string> = {
-  reasoning_budget_exhausted: "reasoning budget exhausted",
-  token_limit: "token limit reached",
-  heavy_call_limit: "heavy-model call limit reached",
-  cost_limit: "cost limit reached",
-};
 
 const ESCALATION_LABELS: Record<string, string> = {
   invalid_actions: "two invalid actions in a row",
@@ -928,7 +922,7 @@ export default function AgentRunPanel({
           <p>
             <strong>{run.status}</strong>
             {run.stop_reason && run.status !== "finished"
-              ? ` (${STOP_LABELS[run.stop_reason] ?? run.stop_reason})`
+              ? ` (${stopLabel(run.stop_reason)})`
               : ""}{" "}
             · step {run.steps_taken}/{run.max_steps} · tokens{" "}
             {run.input_tokens + run.output_tokens}/{run.token_budget} ·{" "}

@@ -28,6 +28,7 @@ from app.domain.agent import (
     write_problem,
 )
 from app.domain.architecture import safe_finish_reason
+from app.domain.checklist import ExpectedFile, incomplete_files
 from app.domain.checklist import Step as ChecklistStep
 from app.domain.ci_loop import GREEN, PATCH_ON_STOP, Batch, protected
 from app.domain.execution import (
@@ -154,6 +155,8 @@ class StepRun:
     criteria: list[str]
     note: str
     brief: dict[str, Any]
+    key: str = ""
+    expected: tuple[ExpectedFile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -218,6 +221,7 @@ class AgentService:
         self._embedder = embedder
         self._checklists = checklists
         self._step_runs: dict[uuid.UUID, StepRun] = {}
+        self._last_read: dict[uuid.UUID, tuple[str, int, int, str]] = {}
         self._provider = provider
         self._tests = tests or TestRunner(
             UnavailableExecutionProvider(),
@@ -425,6 +429,7 @@ class AgentService:
         if not keep:
             self._agents.drop_draft(run.project_id, run.id)
         self._step_runs.pop(run.id, None)
+        self._last_read.pop(run.id, None)
         self._run_skills.pop(run.id, None)
         self._agents.commit()
         logger.info(
@@ -872,7 +877,7 @@ class AgentService:
         try:
             return self._ci_validate(ci, draft).feed
         except ActionError as exc:
-            return {"status": exc.code, "message": str(exc)}
+            return {"status": exc.code, "message": str(exc), **exc.data}
 
     def _ci_static(self, ci: _CIRun, draft: Draft) -> dict[str, Any]:
         cache = ci.check_cache
@@ -881,7 +886,29 @@ class AgentService:
         assert ci.call is not None
         return static_check_data(ci.call)  # ActionError("checks_unavailable") goes to the model
 
+    def _ci_gate(self, ci: _CIRun, draft: Draft) -> None:
+        """No CI push while the step's expected files are incomplete: raises ActionError."""
+        step_run = self._step_runs.get(ci.loop.run_id)
+        if step_run is None or not step_run.expected:
+            return
+        missing, undeleted = incomplete_files(step_run.expected, draft.live().keys())
+        if not missing and not undeleted:
+            return
+        parts = []
+        if missing:
+            parts.append("missing files: " + ", ".join(missing))
+        if undeleted:
+            parts.append("still to delete: " + ", ".join(undeleted))
+        raise ActionError(
+            "step_incomplete",
+            f"CI not started: checklist step {step_run.key} is incomplete ("
+            + "; ".join(parts)
+            + "). Create or delete these files first; nothing was pushed.",
+            data={"missing_files": missing, "files_to_delete": undeleted},
+        )
+
     def _ci_validate(self, ci: _CIRun, draft: Draft) -> Validation:
+        self._ci_gate(ci, draft)
         static = self._ci_static(ci, draft)
         total = int(static.get("total") or 0)
         changes = draft.changes()
@@ -1252,7 +1279,14 @@ class AgentService:
             ],
             "note": "Work on this checklist step only: meet its acceptance criteria. Files "
             "accepted for earlier steps are already in the workspace; keep them. Later steps "
-            "are done in later runs. Expected files are hints, not requirements.",
+            "are done in later runs. "
+            + (
+                "Before CI runs, every expected file marked new must exist in your draft and "
+                "every expected file marked delete must be deleted; other expected files are "
+                "hints."
+                if self._ci_mode(project_id, run)
+                else "Expected files are hints, not requirements."
+            ),
         }
         brief: dict[str, Any] = {
             "acceptance_criteria": [cut(c, 600) for c in step.acceptance_criteria],
@@ -1269,6 +1303,8 @@ class AgentService:
             criteria=list(step.acceptance_criteria),
             note=f"Checklist step {step.key}: {step.title}",
             brief=brief,
+            key=step.key,
+            expected=step.expected_files,
         )
 
     def _criteria(self, run: AgentRun) -> list[str] | None:
@@ -1517,6 +1553,8 @@ class AgentService:
         )  # fmt: skip
         call.criteria = self._criteria(run)
         call.skills = self.run_skills(run)
+        # Only the immediately previous step counts as "read twice in a row".
+        call.last_read = self._last_read.pop(run.id, None)
         if check_cache is not None:
             call.check_cache = check_cache
         ci = self._ci.get(run.id)
@@ -1543,6 +1581,8 @@ class AgentService:
                     data=blocked.data,
                 )
         result = tool.handler(call, action.args)
+        if call.read_key is not None:
+            self._last_read[run.id] = call.read_key
         if action.name != "finish":
             after = hooks.run("after_action", action.name, ctx, disabled_hooks)
             log += after.log

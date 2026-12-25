@@ -19,7 +19,7 @@ from app.domain.agent import (
     search_draft,
 )
 from app.domain.execution import attribute
-from app.domain.patch import path_problem
+from app.domain.patch import content_hash, path_problem
 from app.mcp import tools
 from app.tools.registry import Tier, Tool
 
@@ -45,6 +45,10 @@ class AgentCall:
     criteria: list[str] | None = None
     # The skill catalog of the run (fixed at its start); None means no skills.
     skills: Any = None
+    # The run's previous step when it was a read_file: (path, start, end, content hash).
+    last_read: tuple[str, int, int, str] | None = None
+    # Set by read_file to what this step read; the service keeps it for the next step.
+    read_key: tuple[str, int, int, str] | None = None
 
 
 SKILL_NOTE = (
@@ -128,6 +132,15 @@ def read_file(call: AgentCall, a: Any) -> dict[str, Any]:
     lines = file.content.splitlines()
     start = a.start_line or 1
     end = min(a.end_line or len(lines), len(lines))
+    call.read_key = (a.path, start, end, content_hash(file.content))
+    if call.last_read == call.read_key:
+        return {
+            "summary": "already read, unchanged",
+            "path": a.path,
+            "unchanged": True,
+            "note": "Already read, unchanged: you read these lines in the previous step and the "
+            "file has not changed since; use that content instead of reading it again.",
+        }
     text = "\n".join(lines[start - 1 : end]) if lines else ""
     body = cut(text, MAX_READ_CHARS)
     return {

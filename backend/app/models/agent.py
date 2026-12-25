@@ -78,7 +78,9 @@ class AgentRun(Base):
     task_key: Mapped[str] = mapped_column(String(20), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
     # Why the run ended: finished, user_stop, step_limit, token_budget, time_limit,
-    # repeated_error, provider_error, interrupted, internal_error.
+    # repeated_error, provider_error, interrupted, internal_error; CI loop runs also
+    # app.domain.ci_loop.TERMINAL_REASONS (ci_iteration_limit: the CI iteration cap, apart from
+    # step_limit, the agent's own step cap).
     stop_reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
     stop_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     blocking_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

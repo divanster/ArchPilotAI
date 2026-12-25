@@ -44,9 +44,10 @@ FILE_OVERLAP = 0.5  # "substantially the same files": Jaccard similarity of the 
 # A step beyond these limits gets a quality warning (it is still valid).
 QUALITY_MAX_FILES = 5
 QUALITY_MAX_CRITERIA = 5
-# Where an expected file comes from, in order of preference; "new" is a file the step creates.
-FILE_SOURCES = ("task", "dependency", "repository", "new")
-EXISTING_SOURCES = frozenset(FILE_SOURCES[:3])
+# Where an expected file comes from, in order of preference; "new" is a file the step creates and
+# "delete" an existing file the step removes.
+FILE_SOURCES = ("task", "dependency", "repository", "new", "delete")
+EXISTING_SOURCES = frozenset({*FILE_SOURCES[:3], "delete"})
 COMPONENT_KIND = "component"
 REPOSITORY_STATES = ("none", "unavailable", "mapped")
 # Only explicit wording marks a criterion for manual verification in the deterministic build.
@@ -75,6 +76,16 @@ class ExpectedFile:
 
     def as_json(self) -> dict[str, str]:
         return {"path": self.path, "source": self.source}
+
+
+def incomplete_files(
+    expected: Iterable[ExpectedFile], present: Collection[str]
+) -> tuple[list[str], list[str]]:
+    """What a step's draft still lacks: (new files not created yet, files not deleted yet)."""
+    files = list(expected)
+    missing = sorted(f.path for f in files if f.source == "new" and f.path not in present)
+    undeleted = sorted(f.path for f in files if f.source == "delete" and f.path in present)
+    return missing, undeleted
 
 
 @dataclass(frozen=True)
@@ -405,7 +416,7 @@ def bootstrap_step(app_label: str | None, existing: Collection[str] = ()) -> Ste
     files = tuple(ExpectedFile(p, "new") for p in wanted if p not in present)
     if move:
         files += (
-            ExpectedFile("models.py", "repository"),
+            ExpectedFile("models.py", "delete"),
             ExpectedFile(f"{app_label}/models.py", "new"),
         )
     kept = [p for p in wanted if p in present]

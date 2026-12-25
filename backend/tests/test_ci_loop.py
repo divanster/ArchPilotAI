@@ -51,11 +51,16 @@ from tests.test_checklists import (
     CRITERIA,
     approved_two_steps,
     body_for,
+    decide,
+    proposed,
+    revise,
     run_next,
+    split,
     steps_in,
     stop_after,
     url,
     view,
+    with_criteria,
 )
 from tests.test_ci_execution import PAT, REPO, target, wait_for, zipped
 from tests.test_patches import World, api
@@ -820,6 +825,30 @@ def test_log_tail_drops_ansi_and_timestamps_and_keeps_the_end() -> None:
     assert log_signature(one) != log_signature(one.replace("django", "pytest_django"))
 
 
+def test_log_tail_ends_at_the_failed_step_and_ignores_per_run_cleanup_noise() -> None:
+    def github_log(run: int, artifact: int, rate: str, took: str) -> str:
+        return (
+            "##[group]Run python -m pip install pytest\n"
+            f"Downloading pytest-9.2.0-py3-none-any.whl (1.3 MB)\n   1.3/1.3 MB {rate} 0:00:00\n"
+            "##[endgroup]\n"
+            "collected 0 items\n"
+            f"============ no tests ran in {took} ============\n"
+            "##[error]Process completed with exit code 5.\n"
+            "##[group]Run actions/upload-artifact@v4\n"
+            f"Artifact archpilot-junit has been successfully uploaded! Artifact ID is {artifact}\n"
+            f"Artifact download URL: https://github.com/acme/app/actions/runs/{run}/artifacts/"
+            f"{artifact}\n"
+            "Post job cleanup.\n"
+        )
+
+    one = log_tail(github_log(51787866146, 17849000001, "3.9 MB/s", "0.01s"))
+    two = log_tail(github_log(51788013911, 17849097473, "30.8 MB/s", "0.00s"))
+    assert one.endswith("##[error]Process completed with exit code 5.")
+    assert "no tests ran" in one and "upload-artifact" not in one and "Post job" not in one
+    assert log_signature(one) == log_signature(two)
+    assert log_signature(one) != log_signature(one.replace("exit code 5", "exit code 1"))
+
+
 def test_a_failed_job_without_a_report_feeds_its_log_and_a_repeat_is_not_converging(
     client: TestClient, engine: Engine, world: World, h: Harness
 ) -> None:
@@ -847,6 +876,77 @@ def test_a_failed_job_without_a_report_feeds_its_log_and_a_repeat_is_not_converg
     assert "job_log_tail" in seen and "ImproperlyConfigured: SECRET_KEY" in seen
     assert all(PAT not in r.prompt for r in provider.requests)
     assert loop_rows(engine, run_id, CHECKPOINT)[-1]["last_log_sig"] == log_signature(tail)
+
+
+def test_a_failed_job_with_an_empty_report_feeds_its_log_the_baseline_too(
+    client: TestClient, engine: Engine, world: World, h: Harness
+) -> None:
+    approved_two_steps(client, engine, world)
+    h.gh.reports = [("failure", report())]  # every run, the baseline too: zero test cases
+    h.gh.logs[1000] = "ERROR: no tests ran in the unchanged repository\n"
+    for number in (1001, 1002):
+        h.gh.logs[number] = "ERROR: file or directory not found: tests\n"
+    provider = model([write(INVOICE, invoice()), extend("\nA = 1\n"), extend("\nB = 2\n")])
+    run_id = start(client, world)
+    approve(client, world, run_id)
+    run = finished(client, world, h, run_id)
+    assert (run["status"], run["stop_reason"]) == ("stopped", "not_converging"), run
+    assert [r.url.path for r in h.gh.sent("GET", "/jobs")] == [
+        "/repos/acme/app/actions/runs/1000/jobs",
+        "/repos/acme/app/actions/runs/1001/jobs",
+        "/repos/acme/app/actions/runs/1002/jobs",
+    ]
+    assert len(h.gh.sent("GET", "/logs")) == 3
+    rows = loop_rows(engine, run_id, ITERATION)
+    baseline = next(i for i in rows if i.get("baseline"))
+    assert baseline["log_tail"] == "ERROR: no tests ran in the unchanged repository"
+    stored = [i for i in rows if not i.get("baseline")]
+    assert [(i["report"], i["totals"]) for i in stored] == [(True, {}), (True, {})]
+    assert stored[0]["log_tail"] == "ERROR: file or directory not found: tests"
+    assert len(provider.requests) == 2  # the run ends on the second equal iteration log
+    first = provider.requests[1].prompt
+    assert "file or directory not found" in first
+    assert "baseline_log_tail" in first and "no tests ran in the unchanged repository" in first
+    # The baseline log is context, not a model iteration: two equal iteration logs end the run.
+    assert loop_rows(engine, run_id, CHECKPOINT)[-1]["baseline_log"] == baseline["log_tail"]
+
+
+def test_ci_waits_until_the_step_has_its_expected_files(
+    client: TestClient, engine: Engine, world: World, h: Harness
+) -> None:
+    with_criteria(engine, world, CRITERIA[:2])
+    proposed(client, world)
+    steps = split(CRITERIA[:2])
+    steps[0]["expected_files"] = [
+        {"path": INVOICE, "source": "new"},
+        {"path": TEST_FILE, "source": "new"},
+    ]
+    assert revise(client, world, steps).status_code == 200
+    assert decide(client, world).status_code == 200
+    provider = model(
+        [
+            write(INVOICE, invoice()),
+            action("run_tests", command_id="pytest"),
+            action("finish", summary="done"),
+            write(TEST_FILE, TEST_BODY),
+        ]
+    )
+    run_id = start(client, world)
+    approve(client, world, run_id)  # asked only once the step is complete
+    run = finished(client, world, h, run_id)
+    assert (run["status"], run["stop_reason"]) == ("finished", "green"), run
+    assert [s["error_code"] for s in run["steps"]][:4] == [
+        None,
+        "step_incomplete",
+        "step_incomplete",
+        None,
+    ]
+    assert len(h.gh.dispatches()) == 2  # baseline + one iteration, after the last file
+    assert [p["path"] for p in h.gh.trees[0]["tree"]] == [INVOICE, TEST_FILE]
+    after_first = provider.requests[1].prompt
+    assert "missing files: tests/test_invoice.py" in after_first
+    assert "nothing was pushed" in after_first
+    assert "missing files: tests/test_invoice.py" in provider.requests[3].prompt  # finish refused
 
 
 def test_a_default_branch_equal_to_the_ci_branch_is_never_pushed(
@@ -891,7 +991,7 @@ def test_the_same_failure_three_times_is_not_converging(
     assert "Remaining failure: tests.test_invoice::test_paid" in notes
 
 
-def test_the_iteration_limit_is_a_step_limit(
+def test_the_iteration_limit_is_its_own_stop_reason(
     client: TestClient, engine: Engine, world: World, h: Harness
 ) -> None:
     approved_two_steps(client, engine, world)
@@ -901,7 +1001,7 @@ def test_the_iteration_limit_is_a_step_limit(
     run_id = start(client, world)
     approve(client, world, run_id)
     run = finished(client, world, h, run_id)
-    assert (run["status"], run["stop_reason"]) == ("stopped", "step_limit"), run
+    assert (run["status"], run["stop_reason"]) == ("stopped", "ci_iteration_limit"), run
     assert len(h.gh.sent("POST", "/git/commits")) == 1
 
 

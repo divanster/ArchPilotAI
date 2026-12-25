@@ -24,6 +24,7 @@ from app.domain.checklist import (
     bootstrap_step,
     build_steps,
     framework_missing,
+    incomplete_files,
     order_steps,
     step_warnings,
     validate_checklist,
@@ -482,7 +483,7 @@ def test_bootstrap_settings_must_import_without_environment_variables() -> None:
 def test_bootstrap_moves_a_root_models_py_into_a_known_app() -> None:
     step = bootstrap_step("atlas", existing=["models.py", "README.md"])
     files = {(f.path, f.source) for f in step.expected_files}
-    assert {("models.py", "repository"), ("atlas/models.py", "new")} <= files
+    assert {("models.py", "delete"), ("atlas/models.py", "new")} <= files
     assert "Move the root models.py to atlas/models.py with its content unchanged" in step.goal
     assert "'atlas' to INSTALLED_APPS" in step.goal and len(step.goal) <= MAX_GOAL_CHARS
     assert step.goal.endswith("Verification command: pytest.")
@@ -491,12 +492,26 @@ def test_bootstrap_moves_a_root_models_py_into_a_known_app() -> None:
     ok = validate_checklist(
         [step.as_json(), {**later, "depends_on": ["S-000"]}], [], CRITERIA, known=known
     )
-    assert ("models.py", "repository") in {(f.path, f.source) for f in ok.steps[0].expected_files}
+    assert ("models.py", "delete") in {(f.path, f.source) for f in ok.steps[0].expected_files}
     # No move without a label, or when the app already has its models.
     for label, existing in ((None, ["models.py"]), ("atlas", ["models.py", "atlas/models.py"])):
         other = bootstrap_step(label, existing=existing)
         assert "models.py" not in {f.path for f in other.expected_files}
         assert "Move the root models.py" not in other.goal
+
+
+def test_incomplete_files_lists_missing_new_files_and_pending_deletions() -> None:
+    expected = [
+        ExpectedFile("models.py", "delete"),
+        ExpectedFile("atlas/models.py", "new"),
+        ExpectedFile("pytest.ini", "new"),
+        ExpectedFile("config/settings.py", "repository"),  # existing: a hint, never required
+    ]
+    assert incomplete_files(expected, ["models.py", "pytest.ini"]) == (
+        ["atlas/models.py"],
+        ["models.py"],
+    )
+    assert incomplete_files(expected, ["atlas/models.py", "pytest.ini"]) == ([], [])
 
 
 def django_decision(client: TestClient, world: World, reason: str = "team standard") -> None:

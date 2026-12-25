@@ -490,6 +490,7 @@ class LoopRun:
     seen_runs: set[int] = field(default_factory=set)
     last_sig: str | None = None
     last_log_sig: str | None = None
+    baseline_log: str | None = None
     last: Validation | None = None
     green_sig: str | None = None
     terminal: str | None = None
@@ -523,6 +524,7 @@ class LoopRun:
         self.seen_runs = {int(r) for r in data.get("seen_runs") or []}
         self.fixed = list(data.get("fixed") or [])
         self.last_log_sig = data.get("last_log_sig")
+        self.baseline_log = data.get("baseline_log")
         _set(self.live, iteration=self.iteration, commit=self.head)
 
     def _branch(self, target: CITarget) -> str:
@@ -621,7 +623,9 @@ class LoopRun:
                 },
             )
         if self.iteration >= self.loop.config.max_iterations:
-            return self._end("step_limit", "The maximum number of CI iterations was reached")
+            return self._end(
+                "ci_iteration_limit", "The maximum number of CI iterations was reached"
+            )
         try:
             target = self.loop.target(self.project_id)
         except ProviderUnavailableError as exc:
@@ -734,6 +738,9 @@ class LoopRun:
         }
         if report.log_tail:
             feed["job_log_tail"] = report.log_tail
+        if self.iteration == 1 and self.baseline_log:
+            # Once, with the first result: how the unchanged repository failed.
+            feed["baseline_log_tail"] = self.baseline_log
         log_sig = log_signature(report.log_tail) if report.log_tail else None
         same_log = log_sig is not None and log_sig == self.last_log_sig
         self.last_log_sig = log_sig
@@ -759,7 +766,7 @@ class LoopRun:
         if same_log:
             ended = self._end(
                 NOT_CONVERGING,
-                "The same CI job log without a test report appeared in 2 iterations in a row",
+                "The same CI job log without test results appeared in 2 iterations in a row",
             )
             ended.feed.update(feed)
             return ended
@@ -771,7 +778,9 @@ class LoopRun:
             ended.feed.update(feed)
             return ended
         if self.iteration >= self.loop.config.max_iterations:
-            ended = self._end("step_limit", "The maximum number of CI iterations was reached")
+            ended = self._end(
+                "ci_iteration_limit", "The maximum number of CI iterations was reached"
+            )
             ended.feed.update(feed)
             return ended
         return validation
@@ -815,6 +824,7 @@ class LoopRun:
                 "seen_runs": sorted(self.seen_runs),
                 "fixed": self.fixed[:200],
                 "last_log_sig": self.last_log_sig,
+                "baseline_log": self.baseline_log,
             },
         )
 
@@ -860,6 +870,7 @@ class LoopRun:
             c.name for c in cases if c.outcome in FAILING and not c.flaky
         )
         self.baseline_conclusion = report.conclusion
+        self.baseline_log = report.log_tail
         add_row(
             self.agents,
             self.project_id,
@@ -875,6 +886,7 @@ class LoopRun:
                 "report": report.cases is not None,
                 "failing": len(self.baseline_failing),
                 "totals": _totals(report.cases),
+                **({"log_tail": report.log_tail} if report.log_tail else {}),
             },
         )
 
@@ -914,7 +926,12 @@ class LoopRun:
         return new_sha
 
     def _run_workflow(
-        self, api: _Api, target: CITarget, branch: str, commit: str, workflow_run: list[int]
+        self,
+        api: _Api,
+        target: CITarget,
+        branch: str,
+        commit: str,
+        workflow_run: list[int],
     ) -> _Report:
         workflow = quote(self.loop.config.workflow, safe="")
         api.call(
@@ -944,7 +961,8 @@ class LoopRun:
             except ValueError:
                 cases = None
         tail = None
-        if cases is None and conclusion != "success":
+        # No test case to act on (no report, or one with zero cases): the job log is the context.
+        if not cases and conclusion != "success":
             tail = self._job_log(api, target, number)
         return _Report(number, url, conclusion, cases, tail)
 

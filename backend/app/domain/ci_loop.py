@@ -23,6 +23,7 @@ TERMINAL_REASONS = (
     GREEN,
     NOT_CONVERGING,
     "step_limit",
+    "ci_iteration_limit",
     "token_limit",
     "time_limit",
     "cancelled",
@@ -40,6 +41,7 @@ PATCH_ON_STOP = frozenset(
     {
         NOT_CONVERGING,
         "step_limit",
+        "ci_iteration_limit",
         "token_limit",
         "time_limit",
         "ci_timeout",
@@ -81,6 +83,8 @@ _EXCEPTION = re.compile(r"^\s*([A-Za-z_][\w.]*(?:Error|Exception|Failure|Exit|In
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]")
 # GitHub Actions prefixes every log line with its time; dropped so equal logs compare equal.
 _LOG_TIME = re.compile(r"(?m)^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
+_LONG_NUMBER = re.compile(r"\b\d{6,}\b")
+_RATE = re.compile(r"\b\d+(?:\.\d+)?\s*[kKMGT]?i?B/s\b")  # pip download speeds
 
 
 def normalize_path(path: str | None) -> str:
@@ -115,8 +119,18 @@ def error_category(outcome: str, message: str) -> str:
 
 def log_tail(text: str, cap: int = LOG_TAIL_CHARS) -> str:
     """The end of a CI job log: ANSI escapes and line timestamps removed, at most `cap` chars,
-    starting on a whole line when one fits. The caller scrubs the token first."""
+    starting on a whole line when one fits. The caller scrubs the token first.
+
+    GitHub ends a failed step with an "##[error]" line; what follows is post-job cleanup
+    (artifact upload, git config, runner warnings) with per-run ids. The tail ends at the last
+    such line so the failure, not the cleanup, fills it."""
     clean = _LOG_TIME.sub("", _ANSI.sub("", text.replace("\r\n", "\n"))).strip()
+    lines = clean.split("\n")
+    last_error = max(
+        (i for i, line in enumerate(lines) if line.startswith("##[error]")), default=-1
+    )
+    if last_error >= 0:
+        clean = "\n".join(lines[: last_error + 1])
     if cap <= 0:
         return ""
     if len(clean) <= cap:
@@ -127,9 +141,12 @@ def log_tail(text: str, cap: int = LOG_TAIL_CHARS) -> str:
 
 
 def log_signature(tail: str) -> str:
-    """The last lines of a log tail, normalised: volatile ids, durations and line numbers
-    do not make two logs differ."""
-    lines = [normalize_message(line) for line in tail.splitlines()[-LOG_SIGNATURE_LINES:]]
+    """The last lines of a log tail, normalised: volatile ids, long numbers (run and artifact
+    ids), download rates, durations and line numbers do not make two logs differ."""
+    lines = [
+        _LONG_NUMBER.sub("<n>", normalize_message(_RATE.sub("<rate>", line)))
+        for line in tail.splitlines()[-LOG_SIGNATURE_LINES:]
+    ]
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
 
 
