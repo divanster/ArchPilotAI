@@ -1,7 +1,13 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const unique = (label: string) =>
   `${label} ${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+// Pages are scoped to the open project (route and breadcrumb), not a per-page select.
+const expectScopedTo = (page: Page, name: string) =>
+  expect(
+    page.getByRole("button", { name: `Switch project, current: ${name}` }),
+  ).toBeVisible();
 
 test("generates architecture from confirmed requirements and persists review", async ({
   page,
@@ -29,9 +35,7 @@ test("generates architecture from confirmed requirements and persists review", a
   ).toBeVisible();
 
   await page.getByRole("link", { name: /Requirements/ }).click();
-  await page
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: name });
+  await expectScopedTo(page, name);
   const requirements = page.getByRole("region", { name: "Requirements" });
   await requirements
     .getByLabel("Document to extract from")
@@ -47,9 +51,7 @@ test("generates architecture from confirmed requirements and persists review", a
   );
 
   await page.getByRole("link", { name: /Architecture/ }).click();
-  await page
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: name });
+  await expectScopedTo(page, name);
   const arch = page.getByRole("region", { name: "Architecture" });
   await expect(arch.getByText("No architecture proposals yet.")).toBeVisible();
   await arch.getByRole("button", { name: "Generate architecture" }).click();
@@ -59,6 +61,14 @@ test("generates architecture from confirmed requirements and persists review", a
     arch.getByRole("img", { name: "Component diagram" }),
   ).toBeVisible();
   await expect(arch.getByTestId("diagram-node").first()).toBeVisible();
+  // Without "Show advanced" the coverage matrix is a summary with a "details" link.
+  const coverage = arch
+    .locator(".card")
+    .filter({
+      has: page.getByRole("heading", { name: "Requirement coverage" }),
+    });
+  await expect(coverage).toContainText("requirements addressed");
+  await coverage.getByRole("button", { name: "details" }).click();
   await expect(arch.getByTestId("coverage-row")).toHaveCount(1);
   await expect(arch.getByTestId("coverage-summary")).toContainText(
     "a person must review",
@@ -103,9 +113,7 @@ test("index -> generate -> cited passage -> open the source document", async ({
   ).toBeVisible();
 
   await page.getByRole("link", { name: /Requirements/ }).click();
-  await page
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: name });
+  await expectScopedTo(page, name);
   const requirements = page.getByRole("region", { name: "Requirements" });
   await requirements
     .getByLabel("Document to extract from")
@@ -121,9 +129,7 @@ test("index -> generate -> cited passage -> open the source document", async ({
   );
 
   await page.getByRole("link", { name: /Documents/ }).click();
-  await page
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: name });
+  await expectScopedTo(page, name);
   const search = page.getByRole("region", { name: "Document search" });
   await search.getByRole("button", { name: "Index cite-spec.md" }).click();
   await expect(
@@ -131,9 +137,7 @@ test("index -> generate -> cited passage -> open the source document", async ({
   ).toBeVisible();
 
   await page.getByRole("link", { name: /Architecture/ }).click();
-  await page
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: name });
+  await expectScopedTo(page, name);
   const arch = page.getByRole("region", { name: "Architecture" });
   await arch.getByRole("button", { name: "Generate architecture" }).click();
   await expect(arch.getByTestId("proposal-status")).toHaveText("draft");

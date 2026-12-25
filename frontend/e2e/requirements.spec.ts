@@ -31,9 +31,10 @@ test("extracts requirements with the fake provider and persists human review", a
   ).toBeVisible();
 
   await page.getByRole("link", { name: /Requirements/ }).click();
-  await page
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: name });
+  // Pages are scoped to the open project (route and breadcrumb), not a per-page select.
+  await expect(
+    page.getByRole("button", { name: `Switch project, current: ${name}` }),
+  ).toBeVisible();
   const requirements = page.getByRole("region", { name: "Requirements" });
   await requirements
     .getByLabel("Document to extract from")

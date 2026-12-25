@@ -66,7 +66,8 @@ def reject(client: TestClient, pid: str, patch_id: str, reason: str) -> None:
 
 
 def first_task(world: World) -> dict[str, Any]:
-    return next(iter(world[2].values()))
+    task: dict[str, Any] = next(iter(world[2].values()))
+    return task
 
 
 # ---- feedback ---------------------------------------------------------------------------------
