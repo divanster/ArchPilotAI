@@ -27,7 +27,9 @@ from app.domain.patch import path_problem
 from app.domain.plan import find_path
 
 BOOTSTRAP_KEY = "S-000"
-STEP_KEY = re.compile(r"^(S-\d{2}|S-000)$")
+STEP_KEY = re.compile(r"^(S-\d{2}|S-00\d)$")
+# A corrective step appended to an approved checklist: S-001 ... S-009 (see corrective_step).
+CORRECTIVE_KEYS = tuple(f"S-00{n}" for n in range(1, 10))
 MAX_STEPS = 40
 MAX_TITLE_CHARS = 200
 MAX_GOAL_CHARS = 1000
@@ -127,9 +129,10 @@ class Step:
     grouping_reason: str = ""
     discovery_note: str = ""  # set when the files are found during the run
     shared_criteria: tuple[CriterionReason, ...] = ()  # criteria also covered by another step
+    corrects: str = ""  # a corrective step: the key of the accepted step it completes
 
     def as_json(self) -> dict[str, Any]:
-        return {
+        out = {
             "key": self.key,
             "title": self.title,
             "goal": self.goal,
@@ -141,6 +144,9 @@ class Step:
             "discovery_note": self.discovery_note,
             "shared_criteria": [c.as_json() for c in self.shared_criteria],
         }
+        if self.corrects:
+            out["corrects"] = self.corrects
+        return out
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "Step":
@@ -163,6 +169,7 @@ class Step:
             shared_criteria=tuple(
                 CriterionReason.from_json(c) for c in data.get("shared_criteria", []) or []
             ),
+            corrects=str(data.get("corrects", "") or ""),
         )
 
 
@@ -638,6 +645,82 @@ def _text(value: Any, limit: int) -> str:
     return normalize(str(value or ""))[:limit]
 
 
+# ---- corrective steps (an approved checklist whose accepted step is incomplete) ----------------
+
+
+def corrective_key(keys: Collection[str]) -> str | None:
+    """The next free corrective key (S-001 ... S-009), or None when all are used."""
+    return next((k for k in CORRECTIVE_KEYS if k not in keys), None)
+
+
+def corrective_step(
+    target: Step, missing: Sequence[str], undeleted: Sequence[str], key: str
+) -> Step:
+    """A step that completes an accepted step: exactly its missing new files and the deletions
+    it listed but did not do. It depends on the step it completes and has no criteria (the
+    criteria stay with the accepted step)."""
+    files = tuple(ExpectedFile(p, "new") for p in missing) + tuple(
+        ExpectedFile(p, "delete") for p in undeleted
+    )
+    parts = []
+    if missing:
+        parts.append("create " + ", ".join(missing))
+    if undeleted:
+        parts.append("delete " + ", ".join(undeleted))
+    goal = (
+        f"Complete {target.key} ({target.title}), which was accepted without all of its "
+        f"expected files: {'; '.join(parts)}. Follow the goal of {target.key}: {target.goal}"
+    )
+    return Step(
+        key=key,
+        title=f"Complete {target.key}: {target.title}"[:MAX_TITLE_CHARS],
+        goal=goal[:MAX_GOAL_CHARS],
+        acceptance_criteria=(),
+        expected_files=files,
+        depends_on=(target.key,),
+        grouping_reason=f"{target.key} was accepted without these expected files.",
+        corrects=target.key,
+    )
+
+
+def with_corrections(steps: Sequence[Step], active: Collection[str]) -> list[Step]:
+    """The effective dependencies: every regular step placed after an active corrective step
+    depends on it. The stored steps are not changed."""
+    out: list[Step] = []
+    before: list[str] = []
+    for step in steps:
+        if step.corrects:
+            out.append(step)
+            if step.key in active:
+                before.append(step.key)
+            continue
+        extra = [k for k in before if k not in step.depends_on]
+        out.append(replace(step, depends_on=(*step.depends_on, *extra)) if extra else step)
+    return out
+
+
+def insert_corrective(steps: Sequence[Step], corrective: Step, at: int) -> list[Step]:
+    """The steps with `corrective` at position `at`. Raises ChecklistInvalidError when the
+    effective dependency graph would have a cycle or the order would change."""
+    if corrective.key in {s.key for s in steps}:
+        raise ChecklistInvalidError(
+            [Problem("duplicate_key", f"Step key {corrective.key} is used twice", corrective.key)]
+        )
+    placed = [*steps[:at], corrective, *steps[at:]]
+    effective = with_corrections(placed, {s.key for s in placed if s.corrects})
+    if [s.key for s in order_steps(effective)] != [s.key for s in placed]:
+        raise ChecklistInvalidError(
+            [
+                Problem(
+                    "corrective_order",
+                    f"{corrective.key} cannot run after the accepted steps",
+                    corrective.key,
+                )
+            ]
+        )
+    return placed
+
+
 def _criterion_reasons(raw: Any) -> list[tuple[str, str]]:
     out = []
     for entry in raw or []:
@@ -744,7 +827,7 @@ def validate_checklist(
                     source = known[path]
             if all(f.path != path for f in files):
                 files.append(ExpectedFile(path, source))
-        limit = MAX_BOOTSTRAP_FILES if key == BOOTSTRAP_KEY else MAX_FILES_PER_STEP
+        limit = MAX_BOOTSTRAP_FILES if key.startswith("S-00") else MAX_FILES_PER_STEP
         if len(files) > limit:
             problems.append(Problem("too_many_files", f"{key}: at most {limit} files", key))
         depends: list[str] = []

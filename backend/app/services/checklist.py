@@ -10,8 +10,11 @@ import logging
 import secrets
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
+
+from sqlalchemy.orm import object_session
 
 from app.domain.checklist import (
     Candidates,
@@ -22,9 +25,14 @@ from app.domain.checklist import (
     Step,
     bootstrap_step,
     build_steps,
+    corrective_key,
+    corrective_step,
     framework_missing,
+    incomplete_files,
+    insert_corrective,
     known_files,
     validate_checklist,
+    with_corrections,
 )
 from app.domain.routing import CHECKLIST_PROPOSAL, RoutingError, RoutingPolicy, route_for
 from app.llm.checklist_prompt import (
@@ -85,6 +93,17 @@ class StepState:
     run: AgentRun | None
     patch: CodePatch | None
     resumable: bool
+    # A corrective step's record: who added it, why, its files and its own approval.
+    correction: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class Incomplete:
+    """An accepted step whose expected files are not all in the accepted workspace."""
+
+    step_key: str
+    missing: list[str]  # new files that do not exist
+    to_delete: list[str]  # listed deletions that were not done
 
 
 @dataclass(frozen=True)
@@ -94,6 +113,7 @@ class ChecklistView:
     steps: list[StepState]
     next_step: str | None
     history: list[TaskChecklist]
+    incomplete: list[Incomplete] = field(default_factory=list)
 
 
 def _decider(name: str, reason: str) -> tuple[str, str]:
@@ -141,16 +161,29 @@ class ChecklistService:
         return self._patches.plan_and_task(project_id, plan_id, task_key)
 
     def view(self, project_id: uuid.UUID, plan_id: uuid.UUID, task_key: str) -> ChecklistView:
-        _, task, _ = self._task(project_id, plan_id, task_key)
+        _, task, tasks = self._task(project_id, plan_id, task_key)
         current = self._checklists.current(project_id, task.id)
         history = list(self._checklists.history(project_id, task.id))
         if current is None:
             return ChecklistView(task.key, None, [], None, history)
         states = self.states(project_id, current)
-        return ChecklistView(task.key, current, states, self._next(current, states), history)
+        return ChecklistView(
+            task.key,
+            current,
+            states,
+            self._next(current, states),
+            history,
+            self.incomplete(project_id, task, tasks, current, states),
+        )
 
     def states(self, project_id: uuid.UUID, checklist: TaskChecklist) -> list[StepState]:
-        steps = [Step.from_json(s) for s in checklist.steps]
+        corrections = {
+            str(s["key"]): s["correction"]
+            for s in checklist.steps
+            if isinstance(s.get("correction"), Mapping)
+        }
+        active = {k for k, c in corrections.items() if c.get("status") != "rejected"}
+        steps = with_corrections([Step.from_json(s) for s in checklist.steps], active)
         runs = list(self._agents.runs_for_checklist(project_id, checklist.id))
         for run in runs:
             if run.status == "running" and not is_active(run.id):
@@ -195,14 +228,187 @@ class ChecklistService:
                 and latest.status in ("failed", "stopped")
                 and latest.id in with_draft
             )
-            out.append(StepState(step, status, latest, patch, resumable))
+            out.append(StepState(step, status, latest, patch, resumable, corrections.get(step.key)))
         return out
 
     @staticmethod
     def _next(checklist: TaskChecklist, states: Sequence[StepState]) -> str | None:
         if checklist.status != "approved":
             return None
-        return next((s.step.key for s in states if s.status != "accepted"), None)
+        return next(
+            (
+                s.step.key
+                for s in states
+                if s.status != "accepted"
+                and not (s.correction is not None and s.correction.get("status") == "rejected")
+            ),
+            None,
+        )
+
+    # ---- corrective steps ------------------------------------------------------------------
+
+    def incomplete(
+        self,
+        project_id: uuid.UUID,
+        task: PlanTask,
+        tasks: Sequence[PlanTask],
+        checklist: TaskChecklist,
+        states: Sequence[StepState],
+    ) -> list[Incomplete]:
+        """Accepted steps of an approved checklist that lack expected files, unless a corrective
+        step for them is still open (proposed or approved, not yet accepted)."""
+        if checklist.status != "approved":
+            return []
+        accepted = [s for s in states if s.status == "accepted" and s.step.expected_files]
+        if not accepted:
+            return []
+        open_for = {
+            s.step.corrects
+            for s in states
+            if s.step.corrects
+            and s.status != "accepted"
+            and (s.correction or {}).get("status") != "rejected"
+        }
+        present = self.context(project_id, task, tasks)[1]
+        out = []
+        for state in accepted:
+            if state.step.key in open_for:
+                continue
+            missing, undeleted = incomplete_files(state.step.expected_files, present)
+            if missing or undeleted:
+                out.append(Incomplete(state.step.key, missing, undeleted))
+        return out
+
+    def add_corrective(
+        self,
+        project_id: uuid.UUID,
+        plan_id: uuid.UUID,
+        task_key: str,
+        by: str,
+        reason: str,
+        step_key: str | None = None,
+    ) -> TaskChecklist:
+        """Appends a corrective step after the accepted steps of an approved checklist.
+
+        Its files are exactly what the incomplete step lacks. No stored step changes; later
+        steps depend on it (see with_corrections). It runs only after a person approves it."""
+        name, why = _decider(by, reason)
+        _, task, tasks = self._task(project_id, plan_id, task_key)
+        current = self._checklists.current(project_id, task.id)
+        if current is None:
+            raise ChecklistNotFoundError(task.key)
+        if current.status != "approved":
+            raise ChecklistStateError(
+                "checklist_not_approved",
+                f"The checklist of {task.key} is {current.status}; revise it instead",
+            )
+        states = self.states(project_id, current)
+        busy = next((s for s in states if s.status == "running"), None)
+        if busy is not None:
+            raise ChecklistStateError(
+                "step_in_progress", f"Step {busy.step.key} is running; wait for it or stop it"
+            )
+        gaps = self.incomplete(project_id, task, tasks, current, states)
+        gap = next((g for g in gaps if step_key is None or g.step_key == step_key), None)
+        if gap is None:
+            raise ChecklistStateError(
+                "step_complete",
+                f"Step {step_key[:20]} is not an accepted step with missing files"
+                if step_key
+                else f"Every accepted step of {task.key} has its expected files",
+            )
+        key = corrective_key({s.step.key for s in states})
+        if key is None:
+            raise ChecklistStateError("too_many_corrections", "All corrective keys are used")
+        target = next(Step.from_json(s) for s in current.steps if s["key"] == gap.step_key)
+        step = corrective_step(target, gap.missing, gap.to_delete, key)
+        # After the accepted steps and the corrective steps already added.
+        at = 1 + max(n for n, s in enumerate(states) if s.status == "accepted" or s.step.corrects)
+        stored = [Step.from_json(s) for s in current.steps]
+        insert_corrective(stored, step, at)  # raises on a cycle or a changed order
+        record = {
+            "corrects": gap.step_key,
+            "missing": gap.missing,
+            "to_delete": gap.to_delete,
+            "proposed_by": name,
+            "reason": why,
+            "proposed_at": datetime.now(UTC).isoformat(),
+            "status": "proposed",
+            "decided_by": None,
+            "decision_reason": None,
+            "decided_at": None,
+        }
+        steps = [dict(s) for s in current.steps]
+        steps.insert(at, {**step.as_json(), "correction": record})
+        current.steps = steps
+        self._commit(current)
+        logger.info(
+            "checklist corrective step added project=%s task=%s checklist=%s step=%s "
+            "corrects=%s by=%s missing=%d to_delete=%d",
+            project_id,
+            task.key,
+            current.id,
+            key,
+            gap.step_key,
+            name,
+            len(gap.missing),
+            len(gap.to_delete),
+        )
+        return current
+
+    def decide_corrective(
+        self,
+        project_id: uuid.UUID,
+        plan_id: uuid.UUID,
+        task_key: str,
+        step_key: str,
+        what: str,
+        by: str,
+        reason: str,
+    ) -> TaskChecklist:
+        """A person approves or rejects one proposed corrective step; nothing else changes."""
+        name, why = _decider(by, reason)
+        _, task, _ = self._task(project_id, plan_id, task_key)
+        current = self._checklists.current(project_id, task.id)
+        if current is None:
+            raise ChecklistNotFoundError(task.key)
+        index = next((n for n, s in enumerate(current.steps) if s.get("key") == step_key), None)
+        record = current.steps[index].get("correction") if index is not None else None
+        if index is None or not isinstance(record, Mapping):
+            raise ChecklistStateError(
+                "not_corrective", f"Step {step_key[:20]} is not a corrective step"
+            )
+        if record.get("status") != "proposed":
+            raise ChecklistStateError(
+                "correction_decided", f"Step {step_key} is already {record.get('status')}"
+            )
+        decided = {
+            **record,
+            "status": "approved" if what == "approve" else "rejected",
+            "decided_by": name,
+            "decision_reason": why,
+            "decided_at": datetime.now(UTC).isoformat(),
+        }
+        steps = [dict(s) for s in current.steps]
+        steps[index] = {**steps[index], "correction": decided}
+        current.steps = steps
+        self._commit(current)
+        logger.info(
+            "checklist corrective step %s project=%s task=%s checklist=%s step=%s by=%s",
+            decided["status"],
+            project_id,
+            task.key,
+            current.id,
+            step_key,
+            name,
+        )
+        return current
+
+    @staticmethod
+    def _commit(checklist: TaskChecklist) -> None:
+        session = object_session(checklist)
+        assert session is not None
+        session.commit()
 
     # ---- propose ---------------------------------------------------------------------------
 
@@ -475,7 +681,13 @@ class ChecklistService:
         key = self._next(current, states)
         if key is None:
             raise ChecklistStateError("checklist_complete", "Every step is accepted")
-        return current, states, next(s for s in states if s.step.key == key)
+        state = next(s for s in states if s.step.key == key)
+        if state.correction is not None and state.correction.get("status") != "approved":
+            raise ChecklistStateError(
+                "correction_not_approved",
+                f"Corrective step {key} needs a person's approval before it runs",
+            )
+        return current, states, state
 
     def run_next(
         self,

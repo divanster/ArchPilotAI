@@ -23,17 +23,22 @@ from app.domain.checklist import (
     Step,
     bootstrap_step,
     build_steps,
+    corrective_key,
+    corrective_step,
     framework_missing,
     incomplete_files,
+    insert_corrective,
     order_steps,
     step_warnings,
     validate_checklist,
+    with_corrections,
 )
 from app.domain.patch import has_secret
 from app.llm.contracts import LLMRequest, LLMResponse
 from app.llm.exceptions import LLMUnavailableError
 from app.llm.fake_provider import FakeLLMProvider
 from app.models.agent import AgentDraftFile, AgentRun
+from app.models.checklist import TaskChecklist
 from app.services import agent as agent_service
 from app.tools import get_registry
 from tests.test_agent import ScriptedChecker, action, context_of, finish, write
@@ -512,6 +517,134 @@ def test_incomplete_files_lists_missing_new_files_and_pending_deletions() -> Non
         ["models.py"],
     )
     assert incomplete_files(expected, ["atlas/models.py", "pytest.ini"]) == ([], [])
+
+
+def test_corrective_step_takes_exactly_the_missing_files_and_keeps_the_order_acyclic() -> None:
+    boot = bootstrap_step("atlas", ["models.py"])
+    later = Step("S-01", "Ledger", "g", (CRITERIA[0],), depends_on=("S-000",))
+    missing, undeleted = incomplete_files(boot.expected_files, ["manage.py", "models.py"])
+    assert corrective_key(["S-000", "S-01"]) == "S-001"
+    fix = corrective_step(boot, missing, undeleted, "S-001")
+    assert [(f.path, f.source) for f in fix.expected_files] == [
+        *((p, "new") for p in missing),
+        ("models.py", "delete"),
+    ]
+    assert "manage.py" not in {f.path for f in fix.expected_files}
+    assert (fix.depends_on, fix.corrects, fix.acceptance_criteria) == (("S-000",), "S-000", ())
+    placed = insert_corrective([boot, later], fix, 1)
+    assert [s.key for s in placed] == ["S-000", "S-001", "S-01"]
+    effective = with_corrections(placed, {"S-001"})
+    assert effective[2].depends_on == ("S-000", "S-001")
+    assert placed[0] is boot and placed[2] is later  # stored steps untouched
+    assert [s.key for s in order_steps(effective)] == ["S-000", "S-001", "S-01"]
+    assert with_corrections(placed, set())[2].depends_on == ("S-000",)  # rejected: no dependency
+    assert Step.from_json(fix.as_json()) == fix
+    with pytest.raises(ChecklistInvalidError) as wrong:
+        insert_corrective([boot, later], fix, 0)  # before the step it completes
+    assert wrong.value.problems[0].code == "dependency_cycle"
+
+
+def test_an_incomplete_accepted_step_gets_a_corrective_step_with_fresh_approval(
+    client: TestClient, engine: Engine, world: World
+) -> None:
+    approved_two_steps(client, engine, world)
+    pid = world[0]
+    use(
+        FakeLLMProvider(
+            agent_script=[
+                write("src/invoice.py", body_for(CRITERIA[0])),
+                write("src/legacy.py", "OLD = 1\n"),
+                action("run_static_checks"),
+                finish("step done"),
+            ]
+        )
+    )
+    run1 = run_of(client, world, run_next(client, world))
+    assert review(client, pid, run1["patch_id"]).status_code == 200
+    # S-01 was accepted against expected files it does not have (as before the completeness gate).
+    with Session(engine) as session:
+        checklist = session.scalars(
+            select(TaskChecklist).where(TaskChecklist.status == "approved")
+        ).one()
+        steps = [dict(s) for s in checklist.steps]
+        steps[0]["expected_files"] = [
+            {"path": "src/invoice.py", "source": "new"},
+            {"path": "src/extra.py", "source": "new"},
+            {"path": "src/legacy.py", "source": "delete"},
+        ]
+        checklist.steps = steps
+        session.commit()
+        stored_before = [dict(s) for s in checklist.steps]
+    state = view(client, world)
+    version = state["checklist"]["version"]
+    assert state["incomplete"] == [
+        {"step_key": "S-01", "missing": ["src/extra.py"], "to_delete": ["src/legacy.py"]}
+    ]
+    refused = client.post(url(world, "/corrective-steps"), json={"by": "agent", "reason": "fix"})
+    assert refused.status_code == 422
+
+    added = client.post(
+        url(world, "/corrective-steps"), json={"by": "ana", "reason": "S-01 is incomplete"}
+    )
+    assert added.status_code == 201, added.text
+    body = added.json()
+    assert [s["key"] for s in steps_in(body)] == ["S-01", "S-001", "S-02"]
+    fix = steps_in(body)[1]
+    assert fix["expected_files"] == [
+        {"path": "src/extra.py", "source": "new"},
+        {"path": "src/legacy.py", "source": "delete"},
+    ]
+    assert (fix["corrects"], fix["depends_on"], fix["status"]) == ("S-01", ["S-01"], "todo")
+    assert fix["correction"]["status"] == "proposed"
+    assert (fix["correction"]["proposed_by"], fix["correction"]["reason"]) == (
+        "ana",
+        "S-01 is incomplete",
+    )
+    assert fix["correction"]["missing"] == ["src/extra.py"]
+    assert steps_in(body)[2]["depends_on"] == ["S-01", "S-001"]  # later steps wait for it
+    assert body["incomplete"] == [] and body["next_step"] == "S-001"
+    assert (body["checklist"]["version"], body["checklist"]["status"]) == (version, "approved")
+    with Session(engine) as session:
+        stored = (
+            session.scalars(select(TaskChecklist).where(TaskChecklist.status == "approved"))
+            .one()
+            .steps
+        )
+    assert [stored[0], stored[2]] == stored_before  # accepted and approved steps untouched
+    again = client.post(url(world, "/corrective-steps"), json={"by": "ana", "reason": "x"})
+    assert again.json()["detail"]["code"] == "step_complete"  # one open corrective per step
+
+    blocked = run_next(client, world)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "correction_not_approved"
+    step_url = url(world, "/steps/S-001/approve")
+    assert client.post(step_url, json={"by": "bot", "reason": "ok"}).status_code == 422
+    approved = client.post(step_url, json={"by": "ana", "reason": "files listed"})
+    assert approved.status_code == 200, approved.text
+    record = steps_in(approved.json())[1]["correction"]
+    assert (record["status"], record["decided_by"]) == ("approved", "ana")
+    assert steps_in(approved.json())[0]["status"] == "accepted"
+
+    use(
+        FakeLLMProvider(
+            agent_script=[
+                write("src/extra.py", "EXTRA = 1\n"),
+                action("delete_file", path="src/legacy.py"),
+                action("run_static_checks"),
+                finish("completed S-01"),
+            ]
+        )
+    )
+    run2 = run_of(client, world, run_next(client, world))
+    assert run2["status"] == "finished", run2
+    patch = client.get(api(pid, f"/patches/{run2['patch_id']}")).json()
+    assert {(f["path"], f["change"]) for f in patch["files"]} == {
+        ("src/extra.py", "create"),
+        ("src/legacy.py", "delete"),
+    }
+    assert review(client, pid, run2["patch_id"]).status_code == 200
+    done = view(client, world)
+    assert done["incomplete"] == [] and done["next_step"] == "S-02"
 
 
 def django_decision(client: TestClient, world: World, reason: str = "team standard") -> None:

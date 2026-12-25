@@ -141,6 +141,21 @@ class StepChecksOut(BaseModel):
     finding_total: int | None = None  # actionable findings of the last static check
 
 
+class CorrectionOut(BaseModel):
+    """The audit record of a corrective step and its own approval."""
+
+    corrects: str
+    missing: list[str]
+    to_delete: list[str]
+    proposed_by: str
+    reason: str
+    proposed_at: str
+    status: str  # proposed | approved | rejected
+    decided_by: str | None = None
+    decision_reason: str | None = None
+    decided_at: str | None = None
+
+
 class StepOut(BaseModel):
     key: str
     title: str
@@ -152,6 +167,8 @@ class StepOut(BaseModel):
     grouping_reason: str
     discovery_note: str
     shared_criteria: list[CriterionReasonIO]
+    corrects: str = ""  # a corrective step: the accepted step it completes
+    correction: CorrectionOut | None = None
     criteria_count: int
     warnings: list[str]  # step quality: the step is valid but may be too large or too vague
     status: str  # todo | running | proposed | accepted | rejected | failed | stopped
@@ -181,11 +198,25 @@ class ChecklistOut(ChecklistVersionOut):
     steps: list[StepOut]
 
 
+class IncompleteOut(BaseModel):
+    step_key: str
+    missing: list[str]
+    to_delete: list[str]
+
+
 class ChecklistViewOut(BaseModel):
     task_key: str
     checklist: ChecklistOut | None
     next_step: str | None
     history: list[ChecklistVersionOut]
+    # Accepted steps without all their expected files (a corrective step can complete them).
+    incomplete: list[IncompleteOut] = []
+
+
+class CorrectiveIn(BaseModel):
+    by: str = Field(max_length=100)
+    reason: str = Field(max_length=1000)
+    step_key: str | None = Field(default=None, max_length=20)  # default: the first incomplete
 
 
 # ---- mapping -----------------------------------------------------------------------------------
@@ -224,6 +255,7 @@ def _step(service: ChecklistService, state: StepState) -> StepOut:
     run, patch = state.run, state.patch
     return StepOut(
         **{k: v for k, v in state.step.as_json().items()},
+        correction=CorrectionOut(**state.correction) if state.correction is not None else None,
         criteria_count=len(state.step.acceptance_criteria),
         warnings=step_warnings(state.step),
         status=state.status,
@@ -265,6 +297,10 @@ def _view(service: ChecklistService, view: ChecklistView) -> ChecklistViewOut:
         checklist=_checklist(service, view.checklist, view.steps) if view.checklist else None,
         next_step=view.next_step,
         history=[_version(c) for c in view.history],
+        incomplete=[
+            IncompleteOut(step_key=g.step_key, missing=g.missing, to_delete=g.to_delete)
+            for g in view.incomplete
+        ],
     )
 
 
@@ -421,6 +457,65 @@ def reject_checklist(
         return _current(service, project_id, plan_id, task_key)
     except _HANDLED as exc:
         raise _error(exc) from exc
+
+
+@router.post(f"{BASE}/corrective-steps", response_model=ChecklistViewOut, status_code=201)
+def add_corrective_step(
+    project_id: uuid.UUID,
+    plan_id: uuid.UUID,
+    task_key: str,
+    body: CorrectiveIn,
+    service: ChecklistServiceDep,
+) -> ChecklistViewOut:
+    """Appends a corrective step for an accepted step that lacks expected files."""
+    try:
+        service.add_corrective(project_id, plan_id, task_key, body.by, body.reason, body.step_key)
+        return _current(service, project_id, plan_id, task_key)
+    except _HANDLED as exc:
+        raise _error(exc) from exc
+
+
+def _decide_step(
+    service: ChecklistService,
+    project_id: uuid.UUID,
+    plan_id: uuid.UUID,
+    task_key: str,
+    step_key: str,
+    what: str,
+    body: DecisionIn,
+) -> ChecklistViewOut:
+    try:
+        service.decide_corrective(
+            project_id, plan_id, task_key, step_key, what, body.by, body.reason
+        )
+        return _current(service, project_id, plan_id, task_key)
+    except _HANDLED as exc:
+        raise _error(exc) from exc
+
+
+@router.post(f"{BASE}/steps/{{step_key}}/approve", response_model=ChecklistViewOut)
+def approve_corrective_step(
+    project_id: uuid.UUID,
+    plan_id: uuid.UUID,
+    task_key: str,
+    step_key: str,
+    body: DecisionIn,
+    service: ChecklistServiceDep,
+) -> ChecklistViewOut:
+    """A person approves one corrective step; the rest of the checklist is unchanged."""
+    return _decide_step(service, project_id, plan_id, task_key, step_key, "approve", body)
+
+
+@router.post(f"{BASE}/steps/{{step_key}}/reject", response_model=ChecklistViewOut)
+def reject_corrective_step(
+    project_id: uuid.UUID,
+    plan_id: uuid.UUID,
+    task_key: str,
+    step_key: str,
+    body: DecisionIn,
+    service: ChecklistServiceDep,
+) -> ChecklistViewOut:
+    return _decide_step(service, project_id, plan_id, task_key, step_key, "reject", body)
 
 
 def _check_deployment(deployment: str | None) -> None:
