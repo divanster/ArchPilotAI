@@ -8,6 +8,7 @@ import {
   resumeStep,
   reviseChecklist,
   runNextStep,
+  stopAgentRun,
   type ChecklistStatus,
   type ChecklistStep,
   type ChecklistView,
@@ -64,6 +65,7 @@ export default function ChecklistPanel({
   onOpenPatch,
   onChanged,
   onStatusChange,
+  onShowTab,
 }: {
   projectId: string;
   planId: string;
@@ -75,9 +77,13 @@ export default function ChecklistPanel({
   onChanged?: () => void;
   /** The status of the current checklist version (null: no checklist). */
   onStatusChange?: (status: ChecklistStatus | null) => void;
+  /** Shows another tab of the task (the agent run of a running step). */
+  onShowTab?: (tab: "agent" | "patch") => void;
 }) {
   const [view, setView] = useState<ChecklistView | null>(null);
   const [busy, setBusy] = useState(false);
+  // What the request in flight does, shown when it is why the next step cannot run.
+  const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [problems, setProblems] = useState<Problem[]>([]);
   const [name, setName] = useState("");
@@ -134,8 +140,13 @@ export default function ChecklistPanel({
       depends: { ...edited, [key]: value },
     });
 
-  const act = async (fn: () => Promise<unknown>, fallback: string) => {
+  const act = async (
+    fn: () => Promise<unknown>,
+    fallback: string,
+    label = "Saving a change to the checklist",
+  ) => {
     setBusy(true);
+    setPending(label);
     setError(null);
     setProblems([]);
     try {
@@ -146,7 +157,10 @@ export default function ChecklistPanel({
       setError(e instanceof Error ? e.message : fallback);
       setProblems(problemsOf(e));
     } finally {
-      if (mounted.current) setBusy(false);
+      if (mounted.current) {
+        setBusy(false);
+        setPending(null);
+      }
     }
   };
 
@@ -200,12 +214,21 @@ export default function ChecklistPanel({
     act(
       () => runNextStep(projectId, planId, task.key, { acknowledge, restart }),
       "Could not start the step",
+      restart ? "Restarting the step" : "Starting the next step",
     );
 
   const resume = (stepKey: string) =>
     act(
       () => resumeStep(projectId, planId, task.key, stepKey, acknowledge),
       "Could not resume the step",
+      `Resuming ${stepKey}`,
+    );
+
+  const stopRun = (runId: string) =>
+    act(
+      () => stopAgentRun(projectId, runId),
+      "Could not stop the run",
+      "Stopping the run",
     );
 
   const proposed = checklist?.status === "proposed";
@@ -214,6 +237,9 @@ export default function ChecklistPanel({
   const inProgress = steps.some(
     (s) => s.status === "running" || s.status === "proposed",
   );
+  const runningStep = steps.find((s) => s.status === "running") ?? null;
+  const reviewStep = steps.find((s) => s.status === "proposed") ?? null;
+  const runBlocked = disabled || busy || inProgress;
   const named = name.trim() !== "" && reason.trim() !== "";
   const depsChanged = steps.some(
     (s) => dependsText(s) !== s.depends_on.join(", "),
@@ -437,14 +463,14 @@ export default function ChecklistPanel({
                 <>
                   <button
                     type="button"
-                    disabled={disabled || busy || inProgress}
+                    disabled={runBlocked}
                     onClick={() => void resume(next.key)}
                   >
                     Resume {next.key}
                   </button>
                   <button
                     type="button"
-                    disabled={disabled || busy || inProgress}
+                    disabled={runBlocked}
                     onClick={() => void runNext(true)}
                   >
                     Restart {next.key}
@@ -453,19 +479,81 @@ export default function ChecklistPanel({
               ) : (
                 <button
                   type="button"
-                  disabled={disabled || busy || inProgress || !next}
+                  disabled={runBlocked || !next}
                   onClick={() => void runNext()}
                 >
                   {next ? `Run next step (${next.key})` : "All steps accepted"}
                 </button>
               )}
+              {(next || inProgress) && runBlocked && (
+                <span
+                  className="hint blocked-reason"
+                  role="note"
+                  aria-label="Why the next step cannot run"
+                >
+                  {runningStep ? (
+                    <>
+                      {runningStep.key} is running; the next step starts after
+                      its patch is accepted.{" "}
+                      {runningStep.run && (
+                        <button
+                          type="button"
+                          className="danger"
+                          onClick={() =>
+                            void stopRun(runningStep.run?.id as string)
+                          }
+                        >
+                          Stop {runningStep.key}
+                        </button>
+                      )}{" "}
+                      {onShowTab && (
+                        <button type="button" onClick={() => onShowTab("agent")}>
+                          Open agent run
+                        </button>
+                      )}
+                    </>
+                  ) : reviewStep ? (
+                    <>
+                      The patch of {reviewStep.key}
+                      {reviewStep.patch ? ` (v${reviewStep.patch.version})` : ""}{" "}
+                      waits for your review; the next step starts after it is
+                      accepted.{" "}
+                      {reviewStep.patch && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenPatch(reviewStep.patch?.id as string)
+                          }
+                        >
+                          Review patch of {reviewStep.key}
+                        </button>
+                      )}
+                    </>
+                  ) : busy ? (
+                    <>
+                      {pending ?? "A request"} is in progress; the next step can
+                      run when it finishes.{" "}
+                      <button type="button" onClick={() => void load()}>
+                        Reload checklist
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      A patch action of {task.key} is in progress on the Patch
+                      tab; the next step can run when it finishes.{" "}
+                      {onShowTab && (
+                        <button
+                          type="button"
+                          onClick={() => onShowTab("patch")}
+                        >
+                          Open Patch tab
+                        </button>
+                      )}
+                    </>
+                  )}
+                </span>
+              )}
             </div>
-          )}
-          {approved && inProgress && (
-            <p className="sub">
-              A step is running or waiting for its patch review; the next step
-              starts after its patch is accepted.
-            </p>
           )}
           {view && view.history.length > 1 && (
             <details>

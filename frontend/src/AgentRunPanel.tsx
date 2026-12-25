@@ -123,7 +123,7 @@ function CIJobInfo({ job }: { job: AgentJob }) {
   );
 }
 
-function CIApproval({
+export function CIApproval({
   ci,
   onAnswer,
 }: {
@@ -215,7 +215,7 @@ function CIStatus({
 }
 
 /** What the person sees before the one run-scoped approval of the CI branch. */
-function CiLoopApproval({
+export function CiLoopApproval({
   info,
   onApprove,
   onDeny,
@@ -614,6 +614,7 @@ export default function AgentRunPanel({
   acknowledge,
   disabled,
   onOpenPatch,
+  onChanged,
 }: {
   projectId: string;
   planId: string;
@@ -621,6 +622,8 @@ export default function AgentRunPanel({
   acknowledge: boolean;
   disabled: boolean;
   onOpenPatch: (patchId: string) => void;
+  /** A run was started, stopped or answered here. */
+  onChanged?: () => void;
 }) {
   const advanced = useAdvanced();
   const [run, setRun] = useState<AgentRun | null>(null);
@@ -739,6 +742,7 @@ export default function AgentRunPanel({
           deployment || undefined,
         ),
       );
+      onChanged?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start the agent");
     } finally {
@@ -751,6 +755,7 @@ export default function AgentRunPanel({
     setError(null);
     try {
       setRun(await stopAgentRun(projectId, run.id));
+      onChanged?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not stop the run");
     }
@@ -766,6 +771,7 @@ export default function AgentRunPanel({
         keep_branches: keep,
       });
       if (mounted.current) setRun((cur) => (cur ? { ...cur, ci } : cur));
+      onChanged?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not answer the CI push");
     }
@@ -804,6 +810,7 @@ export default function AgentRunPanel({
       const next = await fn(run.id);
       if (mounted.current)
         setRun((cur) => (cur ? { ...cur, ci_loop: next } : cur));
+      onChanged?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : fallback);
     }

@@ -80,25 +80,30 @@ function json(body: unknown, status = 200) {
   });
 }
 
-function setup(handler: (url: string, init?: RequestInit) => Response) {
+function setup(
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+  props: { disabled?: boolean } = {},
+) {
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
     handler(url, init),
   );
   vi.stubGlobal("fetch", fetchMock);
   const onOpenPatch = vi.fn();
   const onStatusChange = vi.fn();
+  const onShowTab = vi.fn();
   render(
     <ChecklistPanel
       projectId="p"
       planId="pl"
       task={TASK}
       acknowledge={false}
-      disabled={false}
+      disabled={props.disabled ?? false}
       onOpenPatch={onOpenPatch}
       onStatusChange={onStatusChange}
+      onShowTab={onShowTab}
     />,
   );
-  return { fetchMock, onOpenPatch, onStatusChange };
+  return { fetchMock, onOpenPatch, onStatusChange, onShowTab };
 }
 
 function calls(fetchMock: ReturnType<typeof vi.fn>, method: string) {
@@ -259,6 +264,117 @@ describe("ChecklistPanel", () => {
         restart: true,
       });
     });
+  });
+
+  it("says why Run next step is disabled and offers the fix", async () => {
+    const waiting = view(
+      checklist({
+        status: "approved",
+        read_only: true,
+        steps: [
+          step("S-01", {
+            status: "proposed",
+            patch: { id: "pa1", version: 1, status: "proposed" },
+          }),
+          step("S-02", { depends_on: ["S-01"] }),
+        ],
+      }),
+      "S-02",
+    );
+    const { onOpenPatch } = setup(() => json(waiting));
+    const run = await screen.findByRole("button", {
+      name: "Run next step (S-02)",
+    });
+    expect(run).toBeDisabled();
+    const why = screen.getByRole("note", {
+      name: "Why the next step cannot run",
+    });
+    expect(why).toHaveTextContent("The patch of S-01 (v1) waits for your review");
+    fireEvent.click(
+      within(why).getByRole("button", { name: "Review patch of S-01" }),
+    );
+    expect(onOpenPatch).toHaveBeenCalledWith("pa1");
+  });
+
+  it("offers to stop a running step that blocks the next one", async () => {
+    const running = view(
+      checklist({
+        status: "approved",
+        read_only: true,
+        steps: [
+          step("S-01", {
+            status: "running",
+            run: {
+              id: "r1",
+              status: "running",
+              stop_reason: null,
+              steps_taken: 1,
+              resumed_from_run_id: null,
+              started_at: "2026-01-01T00:00:00Z",
+              finished_at: null,
+            },
+          }),
+          step("S-02", { depends_on: ["S-01"] }),
+        ],
+      }),
+      "S-02",
+    );
+    const { fetchMock } = setup(() => json(running));
+    const why = await screen.findByRole("note", {
+      name: "Why the next step cannot run",
+    });
+    expect(why).toHaveTextContent("S-01 is running");
+    fireEvent.click(within(why).getByRole("button", { name: "Stop S-01" }));
+    await vi.waitFor(() =>
+      expect(
+        calls(fetchMock, "POST").some(([u]) =>
+          String(u).endsWith("/agent-runs/r1/stop"),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("names a patch action on the Patch tab as the reason and opens that tab", async () => {
+    const ready = view(checklist({ status: "approved", read_only: true }), "S-01");
+    const { onShowTab } = setup(() => json(ready), { disabled: true });
+    expect(
+      await screen.findByRole("button", { name: "Run next step (S-01)" }),
+    ).toBeDisabled();
+    const why = screen.getByRole("note", {
+      name: "Why the next step cannot run",
+    });
+    expect(why).toHaveTextContent(
+      "A patch action of T-001 is in progress on the Patch tab",
+    );
+    expect(why).not.toHaveTextContent("Another action");
+    fireEvent.click(within(why).getByRole("button", { name: "Open Patch tab" }));
+    expect(onShowTab).toHaveBeenCalledWith("patch");
+  });
+
+  it("names the request in flight as the reason and offers a reload", async () => {
+    const ready = view(checklist({ status: "approved", read_only: true }), "S-01");
+    const { fetchMock } = setup((_url, init) =>
+      (init?.method ?? "GET") === "POST"
+        ? new Promise<Response>(() => undefined)
+        : json(ready),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Run next step (S-01)" }),
+    );
+    const why = await screen.findByRole("note", {
+      name: "Why the next step cannot run",
+    });
+    expect(why).toHaveTextContent("Starting the next step is in progress");
+    expect(
+      screen.getByRole("button", { name: "Run next step (S-01)" }),
+    ).toBeDisabled();
+    const gets = calls(fetchMock, "GET").length;
+    fireEvent.click(
+      within(why).getByRole("button", { name: "Reload checklist" }),
+    );
+    await vi.waitFor(() =>
+      expect(calls(fetchMock, "GET").length).toBeGreaterThan(gets),
+    );
   });
 
   it("shows validation problems of a rejected revision", async () => {

@@ -3,6 +3,7 @@ import AgentRunPanel from "./AgentRunPanel";
 import ChecklistPanel from "./ChecklistPanel";
 import GitPatchActions from "./GitPatchActions";
 import { AdvancedDetails } from "./advanced";
+import type { FocusTab } from "./events";
 import {
   ApiError,
   confirmTechnology,
@@ -26,12 +27,7 @@ function errText(e: unknown, fallback: string): string {
 const removalKey = (r: { file: string; name: string }) =>
   `${r.file}\u0000${r.name}`;
 
-export type TaskTab =
-  | "overview"
-  | "checklist"
-  | "agent"
-  | "patch"
-  | "repository";
+export type TaskTab = FocusTab;
 
 export default function PatchPanel({
   projectId,
@@ -41,6 +37,7 @@ export default function PatchPanel({
   onChanged,
   tab,
   onLatestPatch,
+  onShowTab,
 }: {
   projectId: string;
   planId: string;
@@ -50,6 +47,8 @@ export default function PatchPanel({
   /** Which task tab is showing. Left out, every section is shown (the panel on its own). */
   tab?: TaskTab;
   onLatestPatch?: (latest: PatchSummary | null) => void;
+  /** Switches the task's tab (a patch opened from the checklist shows on the Patch tab). */
+  onShowTab?: (tab: TaskTab) => void;
 }) {
   const [patches, setPatches] = useState<PatchSummary[]>([]);
   const [detail, setDetail] = useState<CodePatchDetail | null>(null);
@@ -269,9 +268,14 @@ export default function PatchPanel({
           onOpenPatch={(id) => {
             void open(id);
             void refresh().catch(() => undefined);
+            onShowTab?.("patch");
           }}
-          onChanged={() => void refresh().catch(() => undefined)}
+          onChanged={() => {
+            void refresh().catch(() => undefined);
+            onChanged();
+          }}
           onStatusChange={setChecklistStatus}
+          onShowTab={onShowTab}
         />
       </div>
       <div hidden={!show("agent")}>
@@ -286,6 +290,7 @@ export default function PatchPanel({
             void refresh().catch(() => undefined);
             onChanged();
           }}
+          onChanged={onChanged}
         />
       </div>
       {error && <p role="alert">{error}</p>}

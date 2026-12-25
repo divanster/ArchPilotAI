@@ -249,7 +249,8 @@ describe("PlanSection", () => {
     await screen.findByText("T-001 · Implement API");
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(screen.getByTestId("plan-status").textContent).toMatch(/approved/i));
-    expect((screen.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
   });
 
   it("shows the server error when no plan can be built", async () => {
@@ -400,6 +401,75 @@ describe("PlanSection", () => {
     );
     await screen.findByText("T-001 · Implement API");
     expect(screen.queryByRole("button", { name: "Edit dependencies" })).toBeNull();
+  });
+
+  const SIX = () =>
+    [6, 5, 4, 3, 2, 1].map((v) =>
+      plan({
+        id: `pl${v}`,
+        version: v,
+        status: v === 6 || v === 2 ? "approved" : "draft",
+        previous_version: v === 6 ? 5 : null,
+        previous_manual_edits:
+          v === 6
+            ? [{ action: "add", task_key: "T-002", depends_on_key: "T-001", reason: "Why", author: "ivan", created_at: "2026-01-01T00:00:00Z" }]
+            : [],
+      }),
+    );
+
+  it("shows only the current plan with Advanced off and keeps older versions collapsed", async () => {
+    const fetchMock = mockFetch(SIX());
+    render(
+      <AdvancedProvider>
+        <PlanSection projectId={PID} />
+      </AdvancedProvider>,
+    );
+    await screen.findByText("T-001 · Implement API");
+    const tabs = screen.getByRole("list", { name: "Plan versions" }).querySelectorAll("button.tab");
+    expect(Array.from(tabs).map((b) => b.textContent?.slice(0, 2))).toEqual(["V6"]);
+    const older = screen.getByText("Older versions (5)").closest("details") as HTMLDetailsElement;
+    expect(older.open).toBe(false);
+    expect(screen.queryByRole("button", { name: /Show \d+ archived drafts/ })).toBeNull();
+    // An approved plan offers no decision; the manual-edits card is behind Advanced.
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.getByText(/1 manual dependency edit\(s\) of version 5 were not carried over/)).toBeTruthy();
+    expect(screen.queryByText(/Manual edits of version 5 \(not carried over\)/)).toBeNull();
+
+    fireEvent.click(within(older).getByRole("button", { name: "V3 · draft" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/plans/pl3"))).toBe(true));
+  });
+
+  it("renders the unmapped Entra ID warning as a neutral note, not an alert", async () => {
+    mockFetch([plan()]);
+    render(<PlanSection projectId={PID} />);
+    await screen.findByText("T-001 · Implement API");
+    const entra = screen.getByText(/have no component with the same name: Entra ID/);
+    expect(entra.closest("[role=note]")).toBeTruthy();
+    expect(entra.closest("[role=alert]")).toBeNull();
+    expect(screen.getByTestId("unmapped-banner").getAttribute("role")).toBe("note");
+    expect(screen.queryAllByRole("alert").some((a) => /Entra ID/.test(a.textContent ?? ""))).toBe(false);
+  });
+
+  it("keeps the full version list and inline manual edits with Advanced on", async () => {
+    window.localStorage.setItem("archpilot.showAdvanced", "1");
+    mockFetch(SIX());
+    render(
+      <AdvancedProvider>
+        <PlanSection projectId={PID} />
+      </AdvancedProvider>,
+    );
+    await screen.findByText("T-001 · Implement API");
+    const tabs = screen.getByRole("list", { name: "Plan versions" }).querySelectorAll("button.tab");
+    expect(Array.from(tabs).map((b) => b.textContent?.slice(0, 2)).filter((l) => l?.startsWith("V"))).toEqual([
+      "V6",
+      "V5",
+      "V4",
+      "V2",
+    ]);
+    expect(screen.getByRole("button", { name: "Show 2 archived drafts" })).toBeTruthy();
+    expect(screen.queryByText(/Older versions/)).toBeNull();
+    expect(screen.getByText(/Manual edits of version 5 \(not carried over\)/)).toBeTruthy();
   });
 });
 

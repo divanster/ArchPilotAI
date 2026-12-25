@@ -3,7 +3,15 @@ import PatchPanel, { type TaskTab } from "./PatchPanel";
 import DecisionsCard from "./DecisionsCard";
 import ProjectHeader from "./ProjectHeader";
 import { StatusBadge } from "./ui";
-import { useAdvanced } from "./advanced";
+import { AdvancedDetails, useAdvanced } from "./advanced";
+import {
+  PROJECT_CHANGED,
+  TASK_FOCUS,
+  announceProjectChanged,
+  takeTaskFocus,
+  type ChangeSource,
+  type TaskFocus,
+} from "./events";
 import {
   buildPlan,
   decidePlan,
@@ -22,6 +30,8 @@ import {
 } from "./api";
 
 const AI_FLAG_PREFIX = "AI recommendation";
+// A diagram node without a component (e.g. an identity provider) is information, not an error.
+const UNMAPPED_NODE_WARNING = /diagram node\(s\) have no component/i;
 
 const TASK_TABS: [TaskTab, string][] = [
   ["overview", "Overview"],
@@ -242,13 +252,17 @@ function TaskCard({
   onToggleSection,
   onEdit,
   approved,
+  focus,
   children,
 }: {
   children: (
     tab: TaskTab,
     reportLatestPatch: (latest: PatchSummary | null) => void,
+    showTab: (tab: TaskTab) => void,
   ) => ReactNode;
   approved: boolean;
+  /** A request (from the Next step card) to show one tab of this task and scroll to it. */
+  focus: { tab: TaskTab; nonce: number } | null;
   task: PlanTask;
   titles: Map<string, string>;
   allTasks: PlanTask[];
@@ -267,9 +281,15 @@ function TaskCard({
   ) => Promise<void>;
 }) {
   const editButton = useRef<HTMLButtonElement>(null);
+  const card = useRef<HTMLLIElement>(null);
   const advanced = useAdvanced();
   const [tab, setTab] = useState<TaskTab>("overview");
   const [latestPatch, setLatestPatch] = useState<PatchSummary | null>(null);
+  useEffect(() => {
+    if (!focus) return;
+    setTab(focus.tab);
+    card.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [focus]);
   const reqKey = `${task.id}:req`;
   const acKey = `${task.id}:ac`;
   const criteria = (task.acceptance_criteria as unknown[])
@@ -279,7 +299,7 @@ function TaskCard({
     .map((r) => requirementLabel(r, titles))
     .filter((r) => r !== "");
   return (
-    <li className="card" data-testid={`task-${task.key}`}>
+    <li className="card" data-testid={`task-${task.key}`} ref={card}>
       <div className="title-row">
         <h3>
           {task.key} · {task.title}
@@ -445,7 +465,7 @@ function TaskCard({
           Approve the plan to use the checklist, agent, patches and repository for this task.
         </p>
       )}
-      {children(tab, setLatestPatch)}
+      {children(tab, setLatestPatch, setTab)}
     </li>
   );
 }
@@ -476,7 +496,33 @@ export default function PlanSection({
   const advanced = useAdvanced();
   const [foreign, setForeign] = useState<string | null>(null);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [focus, setFocus] = useState<
+    { taskKey: string; tab: TaskTab; nonce: number } | null
+  >(null);
+  // Bumped when the Next step card changed something: the task panels load again.
+  const [tick, setTick] = useState(0);
+  const selectedRef = useRef<ImplementationPlan | null>(null);
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
   const fields: EditorFields = { reason, author, setReason, setAuthor };
+
+  const applyFocus = useCallback(
+    async (f: TaskFocus) => {
+      try {
+        if (selectedRef.current?.id !== f.planId) {
+          const plan = await getPlan(projectId, f.planId);
+          selectedRef.current = plan;
+          setSelected(plan);
+        }
+        setFocus({ taskKey: f.taskKey, tab: f.tab, nonce: Date.now() });
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to load plan");
+      }
+    },
+    [projectId],
+  );
+
   const load = useCallback(async () => {
     setLoadError(null);
     try {
@@ -489,15 +535,45 @@ export default function PlanSection({
       setConfirmedCount(reqs.filter((r) => r.status === "confirmed").length);
       setProposals(props);
       setSummaries(list);
-      setSelected(list.length > 0 ? await getPlan(projectId, list[0].id) : null);
+      const first = list.length > 0 ? await getPlan(projectId, list[0].id) : null;
+      selectedRef.current = first;
+      setSelected(first);
+      const pending = takeTaskFocus();
+      if (pending) await applyFocus(pending);
     } catch (e) {
       setLoadError(e instanceof Error ? e.message : "Failed to load plan");
     }
-  }, [projectId]);
+  }, [projectId, applyFocus]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      const pending = takeTaskFocus();
+      if (pending) void applyFocus(pending);
+    };
+    const onChanged = (e: Event) => {
+      if ((e as CustomEvent<ChangeSource>).detail !== "card") return;
+      setFocus(null);
+      setTick((n) => n + 1);
+      const current = selectedRef.current;
+      if (current) void getPlan(projectId, current.id).then(setSelected).catch(() => undefined);
+    };
+    window.addEventListener(TASK_FOCUS, onFocus);
+    window.addEventListener(PROJECT_CHANGED, onChanged);
+    return () => {
+      window.removeEventListener(TASK_FOCUS, onFocus);
+      window.removeEventListener(PROJECT_CHANGED, onChanged);
+    };
+  }, [projectId, applyFocus]);
+
+  function select(id: string) {
+    void getPlan(projectId, id)
+      .then(setSelected)
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load plan"));
+  }
 
   async function act(fn: () => Promise<ImplementationPlan>, fallback: string) {
     setBusy(true);
@@ -519,6 +595,7 @@ export default function PlanSection({
         const rest = (cur ?? []).filter((s) => s.id !== plan.id);
         return [summary, ...rest].sort((a, b) => b.version - a.version);
       });
+      announceProjectChanged("plan");
     } catch (e) {
       setError(e instanceof Error ? e.message : fallback);
     } finally {
@@ -548,6 +625,7 @@ export default function PlanSection({
   }
 
   async function refreshPlan() {
+    announceProjectChanged("plan");
     if (!selected) return;
     try {
       setSelected(await getPlan(projectId, selected.id));
@@ -585,13 +663,17 @@ export default function PlanSection({
   const allOpen = sectionKeys.length > 0 && sectionKeys.every((k) => openSections.has(k));
   const sortedSummaries = [...(summaries ?? [])].sort((a, b) => b.version - a.version);
   const latestIds = new Set(sortedSummaries.slice(0, 3).map((s) => s.id));
-  const newestApproved = sortedSummaries.find((s) => s.status === "approved");
+  // Advanced keeps the full version tabs; otherwise only the current plan (and the one being
+  // looked at) is a tab and every other version sits under "Older versions".
   const isVisible = (s: PlanSummary) =>
     advanced
       ? latestIds.has(s.id) || s.status !== "draft" || s.id === selected?.id
-      : s.id === sortedSummaries[0]?.id || s.id === newestApproved?.id || s.id === selected?.id;
+      : s.id === sortedSummaries[0]?.id || s.id === selected?.id;
   const older = sortedSummaries.filter((s) => !isVisible(s));
-  const shownVersions = showOlder ? sortedSummaries : sortedSummaries.filter(isVisible);
+  const shownVersions =
+    advanced && showOlder ? sortedSummaries : sortedSummaries.filter(isVisible);
+  const notes = (selected?.warnings ?? []).filter((w) => UNMAPPED_NODE_WARNING.test(w));
+  const warnings = (selected?.warnings ?? []).filter((w) => !UNMAPPED_NODE_WARNING.test(w));
   const hasPlan = !!summaries && summaries.length > 0;
   const description = projectDescription ? stripTrailingHeading(projectDescription) : projectDescription;
 
@@ -670,20 +752,14 @@ export default function PlanSection({
                     type="button"
                     className="tab"
                     aria-pressed={selected.id === s.id}
-                    onClick={() =>
-                      void getPlan(projectId, s.id)
-                        .then(setSelected)
-                        .catch((e) =>
-                          setError(e instanceof Error ? e.message : "Failed to load plan"),
-                        )
-                    }
+                    onClick={() => select(s.id)}
                   >
                     V{s.version}
                     <span className="visually-hidden"> ({s.status})</span>
                   </button>
                 </li>
               ))}
-              {older.length > 0 && (
+              {advanced && older.length > 0 && (
                 <li>
                   <button
                     type="button"
@@ -698,6 +774,20 @@ export default function PlanSection({
                 </li>
               )}
             </ul>
+            {!advanced && older.length > 0 && (
+              <details className="older-versions">
+                <summary>Older versions ({older.length})</summary>
+                <ul aria-label="Older plan versions">
+                  {older.map((s) => (
+                    <li key={s.id}>
+                      <button type="button" className="link-button" onClick={() => select(s.id)}>
+                        V{s.version} · {s.status}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
             <div className="title-row">
               <h2>Plan version {selected.version}</h2>
               <StatusBadge status={selected.status} testId="plan-status" />
@@ -707,58 +797,73 @@ export default function PlanSection({
               {selected.dependency_count} dependencies derived · {selected.unmapped_node_count}{" "}
               diagram node(s) unmapped
             </p>
-            {selected.warnings.length > 0 && (
+            {warnings.length > 0 && (
               <ul aria-label="Plan warnings">
-                {selected.warnings.map((w, i) => (
+                {warnings.map((w, i) => (
                   <li key={i} role="alert">
                     <span className="badge badge-warn">Warning</span> {w}
                   </li>
                 ))}
               </ul>
             )}
+            {notes.length > 0 && (
+              <ul aria-label="Plan notes" className="plan-notes">
+                {notes.map((w, i) => (
+                  <li key={i} role="note" className="neutral-note">
+                    <span className="badge">Note</span> {w}
+                  </li>
+                ))}
+              </ul>
+            )}
             {draft && unmappedNotes > 0 && (
-              <p role="alert" data-testid="unmapped-banner">
-                <span className="badge badge-warn">Unmapped dependency</span> {unmappedNotes}{" "}
+              <p role="note" className="neutral-note" data-testid="unmapped-banner">
+                <span className="badge">Unmapped dependency</span> {unmappedNotes}{" "}
                 unmapped dependency note(s) remain. Approving keeps the plan order as derived from
                 the mapped components only.
               </p>
             )}
-            <div className="btn-row">
-              <button
-                type="button"
-                className="approve"
-                disabled={busy || !draft}
-                onClick={() => void act(() => decidePlan(projectId, selected.id, "approve"), "Approve failed")}
-              >
-                Approve
-              </button>
-              <button
-                type="button"
-                className="danger"
-                disabled={busy || !draft}
-                onClick={() => void act(() => decidePlan(projectId, selected.id, "reject"), "Reject failed")}
-              >
-                Reject
-              </button>
-            </div>
+            {draft && (
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="approve"
+                  disabled={busy}
+                  onClick={() => void act(() => decidePlan(projectId, selected.id, "approve"), "Approve failed")}
+                >
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={busy}
+                  onClick={() => void act(() => decidePlan(projectId, selected.id, "reject"), "Reject failed")}
+                >
+                  Reject
+                </button>
+              </div>
+            )}
             {!draft && <p className="hint">Reviewed plans are read-only. Rebuild to create a new version.</p>}
           </div>
 
           {selected.previous_manual_edits.length > 0 && (
-            <div className="card" role="note">
-              <h3>Manual edits of version {selected.previous_version} (not carried over)</h3>
-              <p className="sub">
-                A rebuild never copies manual dependency edits. Re-apply any that still matter.
-              </p>
-              <ul aria-label="Previous manual edits">
-                {selected.previous_manual_edits.map((e, i) => (
-                  <li key={i}>
-                    {e.action === "add" ? "Added" : "Removed"} {e.task_key} → {e.depends_on_key}:{" "}
-                    {e.reason} ({e.author})
-                  </li>
-                ))}
-              </ul>
-            </div>
+            <AdvancedDetails
+              summary={`${selected.previous_manual_edits.length} manual dependency edit(s) of version ${selected.previous_version} were not carried over.`}
+            >
+              <div className="card" role="note">
+                <h3>Manual edits of version {selected.previous_version} (not carried over)</h3>
+                <p className="sub">
+                  A rebuild never copies manual dependency edits. Re-apply any that still matter.
+                </p>
+                <ul aria-label="Previous manual edits">
+                  {selected.previous_manual_edits.map((e, i) => (
+                    <li key={i}>
+                      {e.action === "add" ? "Added" : "Removed"} {e.task_key} → {e.depends_on_key}:{" "}
+                      {e.reason} ({e.author})
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </AdvancedDetails>
           )}
 
           {selected.unattached_questions.length > 0 && (
@@ -794,11 +899,12 @@ export default function PlanSection({
               {allOpen ? "Collapse all" : "Expand all"}
             </button>
           </div>
-          <ol className="stack" aria-label="Plan tasks">
+          <ol className="stack" aria-label="Plan tasks" key={tick}>
             {selected.tasks.map((t) => (
               <TaskCard
                 key={t.id}
                 task={t}
+                focus={focus && focus.taskKey === t.key ? focus : null}
                 titles={titles}
                 allTasks={selected.tasks}
                 editable={!!draft}
@@ -818,7 +924,7 @@ export default function PlanSection({
                 onEdit={edit}
                 approved={selected.status === "approved"}
               >
-                {(tab, reportLatest) => (
+                {(tab, reportLatest, showTab) => (
                   <PatchPanel
                     projectId={projectId}
                     planId={selected.id}
@@ -826,6 +932,7 @@ export default function PlanSection({
                     approved={selected.status === "approved"}
                     tab={tab}
                     onLatestPatch={reportLatest}
+                    onShowTab={showTab}
                     onChanged={() => void refreshPlan()}
                   />
                 )}

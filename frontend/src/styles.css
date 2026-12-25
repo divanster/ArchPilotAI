@@ -1587,3 +1587,9 @@ blockquote {
 .task-tabs { display: flex; gap: 0.25rem; flex-wrap: wrap; margin: 0.5rem 0; }
 .task-tabs .tab[aria-selected="true"] { font-weight: 600; border-bottom: 2px solid var(--accent, #2563eb); }
 .warn-box, .field-warning { border: 1px solid #d97706; background: #fffbeb; color: #78350f; padding: 0.5rem 0.75rem; border-radius: 6px; margin-top: 0.5rem; }
+.neutral-note { list-style: none; padding: 0.5rem 0.75rem; margin: 0.5rem 0; border-radius: 6px; background: var(--neutral-soft); color: var(--color-text); border: 1px solid var(--color-border); }
+.plan-notes { padding: 0; margin: 0; }
+.blocked-reason { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.older-versions { margin: 0.25rem 0 0.5rem; font-size: 0.9rem; }
+.older-versions ul { list-style: none; padding-left: 0.5rem; margin: 0.25rem 0; }
+.ci-approval-inline { margin: 0.5rem 0; }
