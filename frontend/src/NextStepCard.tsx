@@ -3,6 +3,7 @@ import { CIApproval, CiLoopApproval } from "./AgentRunPanel";
 import {
   answerCiPush,
   approveCiLoop,
+  decideCorrectiveStep,
   getAgentRun,
   getChecklist,
   getCiLoopApprovalInfo,
@@ -52,6 +53,8 @@ export interface NextStepState {
     checklist: "none" | "proposed" | "approved";
     nextStep?: string | null;
     resumable?: boolean;
+    /** The next step is a corrective step that waits for a person's approval. */
+    correction?: { corrects: string } | null;
   } | null;
   acceptedPatches: number;
   repositoryConnected: boolean;
@@ -142,7 +145,7 @@ export function deriveNextStep(s: NextStepState): NextStep {
     };
   }
   if (s.openTask) {
-    const { key, checklist, nextStep, resumable } = s.openTask;
+    const { key, checklist, nextStep, resumable, correction } = s.openTask;
     if (checklist === "none") {
       return {
         id: "propose-checklist",
@@ -158,6 +161,15 @@ export function deriveNextStep(s: NextStepState): NextStep {
         title: `Approve the checklist of ${key}`,
         detail: `The checklist of ${key} waits for your approval before the first coding step.`,
         action: "Open checklist",
+        page: "plan",
+      };
+    }
+    if (nextStep && correction) {
+      return {
+        id: "approve-corrective",
+        title: `Approve corrective step ${nextStep} of ${key}`,
+        detail: `${nextStep} completes ${correction.corrects}, which was accepted without all of its files. Run next step stays disabled until a person approves it.`,
+        action: `Approve ${nextStep}`,
         page: "plan",
       };
     }
@@ -291,11 +303,16 @@ async function loadState(projectId: string): Promise<Loaded> {
     const nextStep = status === "approved" ? (view?.next_step ?? null) : null;
     // In step mode a task with accepted step patches still has work while a step is left.
     if (!accepted || nextStep) {
+      const next = cl?.steps.find((s) => s.key === nextStep);
       state.openTask = {
         key: task.key,
         checklist: status,
         nextStep,
-        resumable: !!cl?.steps.find((s) => s.key === nextStep)?.resumable,
+        resumable: !!next?.resumable,
+        correction:
+          next?.correction && next.correction.status !== "approved"
+            ? { corrects: next.correction.corrects }
+            : null,
       };
     }
   }
@@ -314,6 +331,7 @@ export default function NextStepCard({ projectId }: { projectId: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState(false);
+  const [approving, setApproving] = useState(false);
   const [reviewer, setReviewer] = useState("");
   const [reason, setReason] = useState("");
   const [loopInfo, setLoopInfo] = useState<CiLoopApprovalInfo | null>(null);
@@ -407,6 +425,7 @@ export default function NextStepCard({ projectId }: { projectId: string }) {
     try {
       await fn();
       setRejecting(false);
+      setApproving(false);
       setReason("");
       announceProjectChanged("card");
       await reload();
@@ -502,6 +521,59 @@ export default function NextStepCard({ projectId }: { projectId: string }) {
           {step.action}
         </button>
       </div>
+    );
+  } else if (step.id === "approve-corrective" && open?.nextStep && state.planId) {
+    const planId = state.planId;
+    const stepKey = open.nextStep;
+    actions = (
+      <>
+        <div className="btn-row">
+          <button
+            type="button"
+            className="primary"
+            aria-expanded={approving}
+            onClick={() => setApproving((v) => !v)}
+          >
+            {step.action}
+          </button>
+          <button type="button" onClick={() => focus(open.key, "checklist")}>
+            Open checklist
+          </button>
+        </div>
+        {approving && (
+          <div role="group" aria-label={`Approve corrective step ${stepKey} of ${open.key}`}>
+            <label>
+              Your name{" "}
+              <input value={reviewer} maxLength={100} onChange={(e) => setReviewer(e.target.value)} />
+            </label>{" "}
+            <label>
+              Reason{" "}
+              <input value={reason} maxLength={1000} onChange={(e) => setReason(e.target.value)} />
+            </label>
+            <div className="btn-row">
+              <button
+                type="button"
+                disabled={busy || !reviewer.trim() || !reason.trim()}
+                onClick={() =>
+                  void act(
+                    () =>
+                      decideCorrectiveStep(projectId, planId, open.key, stepKey, "approve", {
+                        by: reviewer.trim(),
+                        reason: reason.trim(),
+                      }),
+                    "Could not approve the corrective step",
+                  )
+                }
+              >
+                Confirm approve
+              </button>
+              <button type="button" onClick={() => setApproving(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </>
     );
   } else if (step.id === "run-next-step" && open?.nextStep && state.planId) {
     const planId = state.planId;

@@ -1540,7 +1540,25 @@ export interface ChecklistStepInput {
   shared_criteria: ChecklistCriterionReason[];
 }
 
+/** The audit record of a corrective step and its own approval. */
+export interface ChecklistCorrection {
+  /** The accepted step this corrective step completes. */
+  corrects: string;
+  missing: string[];
+  to_delete: string[];
+  proposed_by: string;
+  reason: string;
+  proposed_at: string;
+  status: "proposed" | "approved" | "rejected";
+  decided_by: string | null;
+  decision_reason: string | null;
+  decided_at: string | null;
+}
+
 export interface ChecklistStep extends ChecklistStepInput {
+  /** A corrective step: the key of the accepted step it completes. */
+  corrects?: string;
+  correction?: ChecklistCorrection | null;
   related_items: { node_id: string; kind: string; label: string }[];
   criteria_count: number;
   /** Step quality: the step is valid but may be too large or too vague. */
@@ -1585,6 +1603,16 @@ export interface ChecklistView {
   checklist: TaskChecklist | null;
   next_step: string | null;
   history: ChecklistVersion[];
+  /** Accepted steps without all their expected files (a corrective step can complete them). */
+  incomplete?: ChecklistIncomplete[];
+}
+
+export interface ChecklistIncomplete {
+  step_key: string;
+  /** New files that do not exist. */
+  missing: string[];
+  /** Listed deletions that were not done. */
+  to_delete: string[];
 }
 
 const checklistPath = (projectId: string, planId: string, key: string) =>
@@ -1640,6 +1668,32 @@ export const decideChecklist = (
 ) =>
   request<ChecklistView>(
     `${checklistPath(projectId, planId, key)}/${decision}`,
+    { method: "POST", body: JSON.stringify(body) },
+  );
+
+/** Appends a corrective step for an accepted step that lacks expected files. */
+export const addCorrectiveStep = (
+  projectId: string,
+  planId: string,
+  key: string,
+  body: { by: string; reason: string; step_key?: string },
+) =>
+  request<ChecklistView>(`${checklistPath(projectId, planId, key)}/corrective-steps`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+/** A person approves or rejects one corrective step. */
+export const decideCorrectiveStep = (
+  projectId: string,
+  planId: string,
+  key: string,
+  stepKey: string,
+  decision: "approve" | "reject",
+  body: { by: string; reason: string },
+) =>
+  request<ChecklistView>(
+    `${checklistPath(projectId, planId, key)}/steps/${encodeURIComponent(stepKey)}/${decision}`,
     { method: "POST", body: JSON.stringify(body) },
   );
 

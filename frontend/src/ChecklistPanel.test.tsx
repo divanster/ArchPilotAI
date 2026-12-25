@@ -519,3 +519,192 @@ describe("ChecklistPanel", () => {
     expect(polls).toBeGreaterThan(before);
   });
 });
+
+const ACCEPTED = step("S-000", {
+  status: "accepted",
+  expected_files: [
+    { path: "src/a.py", source: "new" },
+    { path: "src/old.py", source: "delete" },
+  ],
+});
+
+function correction(
+  over: Partial<NonNullable<ChecklistStep["correction"]>> = {},
+): NonNullable<ChecklistStep["correction"]> {
+  return {
+    corrects: "S-000",
+    missing: ["src/a.py"],
+    to_delete: ["src/old.py"],
+    proposed_by: "ana",
+    reason: "Files are missing",
+    proposed_at: "2026-01-01T00:00:00Z",
+    status: "proposed",
+    decided_by: null,
+    decision_reason: null,
+    decided_at: null,
+    ...over,
+  };
+}
+
+function corrective(over: Partial<NonNullable<ChecklistStep["correction"]>> = {}) {
+  return step("S-001", {
+    title: "Complete S-000: Title S-000",
+    acceptance_criteria: [],
+    criteria_count: 0,
+    expected_files: [
+      { path: "src/a.py", source: "new" },
+      { path: "src/old.py", source: "delete" },
+    ],
+    depends_on: ["S-000"],
+    corrects: "S-000",
+    correction: correction(over),
+  });
+}
+
+function approvedView(steps: ChecklistStep[], next: string | null) {
+  return view(checklist({ status: "approved", read_only: true, steps }), next);
+}
+
+async function fillAndConfirm(group: string, confirm: string) {
+  const form = await screen.findByRole("group", { name: group });
+  const button = within(form).getByRole("button", { name: confirm });
+  expect(button).toBeDisabled();
+  fireEvent.change(within(form).getByLabelText(/Your name/), {
+    target: { value: "bob" },
+  });
+  fireEvent.change(within(form).getByLabelText(/Reason/), {
+    target: { value: "checked" },
+  });
+  fireEvent.click(button);
+}
+
+const postBody = (fetchMock: ReturnType<typeof vi.fn>, suffix: string) => {
+  const call = calls(fetchMock, "POST").find(([u]) => String(u).endsWith(suffix));
+  return call ? JSON.parse(String((call[1] as RequestInit).body)) : undefined;
+};
+
+describe("ChecklistPanel corrective steps", () => {
+  it("shows the incomplete notice, adds a corrective step and hides the notice", async () => {
+    let current: ChecklistView = {
+      ...approvedView([ACCEPTED, step("S-01", { depends_on: ["S-000"] })], "S-01"),
+      incomplete: [
+        { step_key: "S-000", missing: ["src/a.py"], to_delete: ["src/old.py"] },
+      ],
+    };
+    const { fetchMock } = setup((url) => {
+      if (url.endsWith(`${BASE}/corrective-steps`)) {
+        current = {
+          ...approvedView(
+            [ACCEPTED, corrective(), step("S-01", { depends_on: ["S-000", "S-001"] })],
+            "S-001",
+          ),
+          incomplete: [],
+        };
+        return json(current, 201);
+      }
+      return json(current);
+    });
+    const notice = await screen.findByLabelText("Incomplete S-000");
+    expect(notice).toHaveTextContent("S-000 was accepted without: src/a.py");
+    expect(notice).toHaveTextContent("Not deleted: src/old.py");
+    fireEvent.click(
+      within(notice).getByRole("button", { name: "Add corrective step for S-000" }),
+    );
+    await fillAndConfirm("Add corrective step for S-000", "Add corrective step");
+    await vi.waitFor(() =>
+      expect(screen.queryByLabelText("Incomplete accepted steps")).toBeNull(),
+    );
+    expect(postBody(fetchMock, `${BASE}/corrective-steps`)).toEqual({
+      by: "bob",
+      reason: "checked",
+      step_key: "S-000",
+    });
+    expect(screen.getByLabelText("Corrective S-001")).toHaveTextContent("corrective");
+    const record = screen.getByLabelText("Correction of S-001");
+    expect(record).toHaveTextContent("Completes S-000 · create src/a.py · delete src/old.py");
+    expect(record).toHaveTextContent("Added by ana: Files are missing");
+    expect(screen.getByLabelText("Expected files of S-001")).toHaveTextContent(
+      "src/old.py (delete)",
+    );
+  });
+
+  it("does not show the notice when every accepted step is complete", async () => {
+    setup(() => json({ ...approvedView([ACCEPTED], null), incomplete: [] }));
+    await screen.findByLabelText("Status of S-000");
+    expect(screen.queryByLabelText("Incomplete accepted steps")).toBeNull();
+    expect(screen.queryByText(/was accepted without/)).toBeNull();
+  });
+
+  it("keeps Run next step disabled until a person approves the corrective step", async () => {
+    let current = approvedView([ACCEPTED, corrective()], "S-001");
+    const { fetchMock } = setup((url) => {
+      if (url.endsWith(`${BASE}/steps/S-001/approve`)) {
+        current = approvedView(
+          [
+            ACCEPTED,
+            corrective({ status: "approved", decided_by: "bob", decision_reason: "checked" }),
+          ],
+          "S-001",
+        );
+        return json(current);
+      }
+      return json(current);
+    });
+    const run = await screen.findByRole("button", { name: "Run next step (S-001)" });
+    expect(run).toBeDisabled();
+    expect(
+      screen.getByRole("note", { name: "Why the next step cannot run" }),
+    ).toHaveTextContent(
+      "S-001 is a corrective step for S-000; it runs only after a person approves it.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Approve S-001" }));
+    await fillAndConfirm("Approve S-001", "Confirm approve");
+    await vi.waitFor(() =>
+      expect(screen.getByRole("button", { name: "Run next step (S-001)" })).not.toBeDisabled(),
+    );
+    expect(postBody(fetchMock, `${BASE}/steps/S-001/approve`)).toEqual({
+      by: "bob",
+      reason: "checked",
+    });
+    expect(screen.getByLabelText("Correction of S-001")).toHaveTextContent(
+      "Approved by bob: checked",
+    );
+    expect(screen.queryByRole("note", { name: "Why the next step cannot run" })).toBeNull();
+  });
+
+  it("shows a rejected corrective step as skipped and runs the next one", async () => {
+    let current = approvedView(
+      [ACCEPTED, corrective(), step("S-01", { depends_on: ["S-000", "S-001"] })],
+      "S-001",
+    );
+    const { fetchMock } = setup((url) => {
+      if (url.endsWith(`${BASE}/steps/S-001/reject`)) {
+        current = approvedView(
+          [
+            ACCEPTED,
+            corrective({ status: "rejected", decided_by: "bob", decision_reason: "checked" }),
+            step("S-01", { depends_on: ["S-000"] }),
+          ],
+          "S-01",
+        );
+        return json(current);
+      }
+      return json(current);
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Reject S-001" }));
+    await fillAndConfirm("Reject S-001", "Confirm reject");
+    expect(
+      await screen.findByRole("button", { name: "Run next step (S-01)" }),
+    ).not.toBeDisabled();
+    expect(postBody(fetchMock, `${BASE}/steps/S-001/reject`)).toEqual({
+      by: "bob",
+      reason: "checked",
+    });
+    expect(screen.getByTestId("step-S-001")).toBeInTheDocument();
+    expect(screen.getByLabelText("Status of S-001")).toHaveTextContent("skipped");
+    expect(screen.getByLabelText("Correction of S-001")).toHaveTextContent(
+      "Rejected by bob: checked · skipped, it does not run",
+    );
+    expect(screen.queryByRole("button", { name: "Approve S-001" })).toBeNull();
+  });
+});

@@ -256,4 +256,45 @@ describe("NextStepCard", () => {
     fireEvent.click(await within(card).findByRole("button", { name: "Run next step (S-000)" }));
     await waitFor(() => expect(posts(fetchMock, "/checklist/run-next")).toHaveLength(1));
   });
+
+  it("asks for approval of an unapproved corrective step instead of running it", async () => {
+    const fetchMock = world((url, init) => {
+      if (url.endsWith("/checklist/steps/S-001/approve") && init?.method === "POST")
+        return json({ task_key: "T-001", checklist: null, next_step: null, history: [] });
+      if (url.endsWith("/tasks/T-001/checklist"))
+        return json({
+          task_key: "T-001",
+          checklist: {
+            id: "c1",
+            version: 1,
+            status: "approved",
+            steps: [
+              { key: "S-000", resumable: false, status: "accepted" },
+              { key: "S-001", resumable: false, correction: { corrects: "S-000", status: "proposed" } },
+            ],
+          },
+          next_step: "S-001",
+          history: [],
+        });
+      return undefined;
+    });
+    render(<NextStepCard projectId={PID} />);
+    const card = await screen.findByRole("region", { name: "Next step" });
+    await within(card).findByText("Approve corrective step S-001 of T-001");
+    expect(card).toHaveTextContent("Run next step stays disabled until a person approves it.");
+    expect(within(card).queryByRole("button", { name: /Run next step/ })).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: "Approve S-001" }));
+    const form = within(card).getByRole("group", { name: "Approve corrective step S-001 of T-001" });
+    const confirm = within(form).getByRole("button", { name: "Confirm approve" });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(within(form).getByLabelText(/Your name/), { target: { value: "Ivan" } });
+    fireEvent.change(within(form).getByLabelText(/Reason/), { target: { value: "Files are missing" } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(posts(fetchMock, "/checklist/steps/S-001/approve")).toHaveLength(1));
+    const [, init] = posts(fetchMock, "/checklist/steps/S-001/approve")[0];
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({
+      by: "Ivan",
+      reason: "Files are missing",
+    });
+  });
 });

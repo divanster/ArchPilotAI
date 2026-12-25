@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  addCorrectiveStep,
   agentReviseChecklist,
   buildChecklist,
   decideChecklist,
+  decideCorrectiveStep,
   getChecklist,
   resumeStep,
   reviseChecklist,
@@ -37,11 +39,14 @@ function parseKeys(text: string): string[] {
     .filter((k) => k !== "");
 }
 
+const skipped = (step: ChecklistStep) =>
+  step.correction?.status === "rejected";
+
 function StepStatus({ step }: { step: ChecklistStep }) {
   return (
     <span className="sub" aria-label={`Status of ${step.key}`}>
       {" "}
-      <span className="badge">{step.status}</span>
+      <span className="badge">{skipped(step) ? "skipped" : step.status}</span>
       {step.patch ? ` · patch v${step.patch.version} ${step.patch.status}` : ""}
       {step.checks.tests ? ` · tests ${step.checks.tests}` : ""}
       {step.checks.finding_total !== null
@@ -53,6 +58,75 @@ function StepStatus({ step }: { step: ChecklistStep }) {
       {step.run?.resumed_from_run_id ? " · resumed" : ""}
       {step.resumable ? " · checkpoint saved" : ""}
     </span>
+  );
+}
+
+/** A button that asks for the person's name and a reason before it acts. */
+function NamedAction({
+  label,
+  confirm,
+  danger = false,
+  disabled,
+  onConfirm,
+}: {
+  label: string;
+  confirm: string;
+  danger?: boolean;
+  disabled: boolean;
+  /** Resolves true when the action succeeded (the form then closes). */
+  onConfirm: (by: string, reason: string) => Promise<boolean>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [by, setBy] = useState("");
+  const [why, setWhy] = useState("");
+  return (
+    <>
+      <button
+        type="button"
+        className={danger ? "danger" : undefined}
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {label}
+      </button>
+      {open && (
+        <span role="group" aria-label={label}>
+          {" "}
+          <label>
+            Your name{" "}
+            <input
+              value={by}
+              maxLength={100}
+              onChange={(e) => setBy(e.target.value)}
+            />
+          </label>{" "}
+          <label>
+            Reason{" "}
+            <input
+              value={why}
+              maxLength={1000}
+              onChange={(e) => setWhy(e.target.value)}
+            />
+          </label>{" "}
+          <button
+            type="button"
+            className={danger ? "danger" : undefined}
+            disabled={disabled || !by.trim() || !why.trim()}
+            onClick={() =>
+              void onConfirm(by.trim(), why.trim()).then((ok) => {
+                if (ok) setOpen(false);
+              })
+            }
+          >
+            {confirm}
+          </button>{" "}
+          <button type="button" onClick={() => setOpen(false)}>
+            Cancel
+          </button>
+        </span>
+      )}
+    </>
   );
 }
 
@@ -145,7 +219,7 @@ export default function ChecklistPanel({
     fn: () => Promise<unknown>,
     fallback: string,
     label = "Saving a change to the checklist",
-  ) => {
+  ): Promise<boolean> => {
     setBusy(true);
     setPending(label);
     setError(null);
@@ -154,9 +228,11 @@ export default function ChecklistPanel({
       await fn();
       await load();
       onChanged?.();
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : fallback);
       setProblems(problemsOf(e));
+      return false;
     } finally {
       if (mounted.current) {
         setBusy(false);
@@ -232,15 +308,57 @@ export default function ChecklistPanel({
       "Stopping the run",
     );
 
+  const addCorrective = (stepKey: string, by: string, why: string) =>
+    act(
+      async () => {
+        setView(
+          await addCorrectiveStep(projectId, planId, task.key, {
+            by,
+            reason: why,
+            step_key: stepKey,
+          }),
+        );
+      },
+      "Could not add the corrective step",
+      "Adding a corrective step",
+    );
+
+  const decideCorrective = (
+    stepKey: string,
+    decision: "approve" | "reject",
+    by: string,
+    why: string,
+  ) =>
+    act(
+      async () => {
+        setView(
+          await decideCorrectiveStep(
+            projectId,
+            planId,
+            task.key,
+            stepKey,
+            decision,
+            { by, reason: why },
+          ),
+        );
+      },
+      "Could not record the decision",
+      `Recording the decision on ${stepKey}`,
+    );
+
   const proposed = checklist?.status === "proposed";
   const approved = checklist?.status === "approved";
   const next = steps.find((s) => s.key === view?.next_step) ?? null;
+  const incomplete = approved ? (view?.incomplete ?? []) : [];
+  // A corrective step runs only after a person approves it.
+  const unapproved =
+    next?.correction && next.correction.status !== "approved" ? next : null;
   const inProgress = steps.some(
     (s) => s.status === "running" || s.status === "proposed",
   );
   const runningStep = steps.find((s) => s.status === "running") ?? null;
   const reviewStep = steps.find((s) => s.status === "proposed") ?? null;
-  const runBlocked = disabled || busy || inProgress;
+  const runBlocked = disabled || busy || inProgress || !!unapproved;
   const named = name.trim() !== "" && reason.trim() !== "";
   const depsChanged = steps.some(
     (s) => dependsText(s) !== s.depends_on.join(", "),
@@ -288,20 +406,103 @@ export default function ChecklistPanel({
               ))}
             </ul>
           )}
+          {incomplete.length > 0 && (
+            <div aria-label="Incomplete accepted steps">
+              {incomplete.map((g) => (
+                <div
+                  key={g.step_key}
+                  className="hint"
+                  aria-label={`Incomplete ${g.step_key}`}
+                >
+                  {g.missing.length > 0 && (
+                    <p>
+                      {g.step_key} was accepted without:{" "}
+                      {g.missing.join(", ")}
+                    </p>
+                  )}
+                  {g.to_delete.length > 0 && (
+                    <p>Not deleted: {g.to_delete.join(", ")}</p>
+                  )}
+                  <NamedAction
+                    label={`Add corrective step for ${g.step_key}`}
+                    confirm="Add corrective step"
+                    disabled={disabled || busy || !!runningStep}
+                    onConfirm={(by, why) => addCorrective(g.step_key, by, why)}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
           <ol aria-label="Checklist steps">
             {steps.map((s) => (
               <li key={s.key} data-testid={`step-${s.key}`}>
                 <strong>
                   {s.key} {s.title}
                 </strong>{" "}
-                <span
-                  className="badge"
-                  aria-label={`Criteria count of ${s.key}`}
-                >
-                  {s.criteria_count} criteria
-                </span>
+                {s.correction ? (
+                  <span className="badge" aria-label={`Corrective ${s.key}`}>
+                    corrective
+                  </span>
+                ) : (
+                  <span
+                    className="badge"
+                    aria-label={`Criteria count of ${s.key}`}
+                  >
+                    {s.criteria_count} criteria
+                  </span>
+                )}
                 <StepStatus step={s} />
                 <p className="sub">{s.goal}</p>
+                {s.correction && (
+                  <div aria-label={`Correction of ${s.key}`}>
+                    <p className="sub">
+                      Completes {s.correction.corrects}
+                      {s.correction.missing.length > 0
+                        ? ` · create ${s.correction.missing.join(", ")}`
+                        : ""}
+                      {s.correction.to_delete.length > 0
+                        ? ` · delete ${s.correction.to_delete.join(", ")}`
+                        : ""}
+                      . Added by {s.correction.proposed_by}:{" "}
+                      {s.correction.reason}
+                    </p>
+                    {s.correction.status === "proposed" ? (
+                      <p className="sub">
+                        Waits for a person&apos;s approval before it runs.{" "}
+                        <NamedAction
+                          label={`Approve ${s.key}`}
+                          confirm="Confirm approve"
+                          disabled={disabled || busy}
+                          onConfirm={(by, why) =>
+                            decideCorrective(s.key, "approve", by, why)
+                          }
+                        />{" "}
+                        <NamedAction
+                          label={`Reject ${s.key}`}
+                          confirm="Confirm reject"
+                          danger
+                          disabled={disabled || busy}
+                          onConfirm={(by, why) =>
+                            decideCorrective(s.key, "reject", by, why)
+                          }
+                        />
+                      </p>
+                    ) : (
+                      <p className="sub">
+                        {s.correction.status === "approved"
+                          ? "Approved"
+                          : "Rejected"}{" "}
+                        by {s.correction.decided_by}
+                        {s.correction.decision_reason
+                          ? `: ${s.correction.decision_reason}`
+                          : ""}
+                        {s.correction.status === "rejected"
+                          ? " · skipped, it does not run"
+                          : ""}
+                      </p>
+                    )}
+                  </div>
+                )}
                 {s.grouping_reason && (
                   <p className="sub" aria-label={`Why grouped ${s.key}`}>
                     Why grouped: {s.grouping_reason}
@@ -529,6 +730,13 @@ export default function ChecklistPanel({
                           Review patch of {reviewStep.key}
                         </button>
                       )}
+                    </>
+                  ) : unapproved?.correction ? (
+                    <>
+                      {unapproved.key} is a corrective step for{" "}
+                      {unapproved.correction.corrects}; it runs only after a
+                      person approves it. Approve or reject it in the step
+                      above.
                     </>
                   ) : busy ? (
                     <>

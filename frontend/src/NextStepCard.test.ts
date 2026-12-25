@@ -55,6 +55,22 @@ describe("deriveNextStep", () => {
       openTask: { key: "T-001", checklist: "approved", nextStep: "S-01", resumable: true },
     });
     expect(resume.action).toBe("Resume S-01");
+    const corrective = derive({
+      openTask: {
+        key: "T-001",
+        checklist: "approved",
+        nextStep: "S-001",
+        correction: { corrects: "S-000" },
+      },
+    });
+    expect(corrective.id).toBe("approve-corrective");
+    expect([corrective.title, corrective.action]).toEqual([
+      "Approve corrective step S-001 of T-001",
+      "Approve S-001",
+    ]);
+    expect(corrective.detail).toContain(
+      "S-001 completes S-000, which was accepted without all of its files. Run next step stays disabled until a person approves it.",
+    );
   });
 
   it("asks to connect a repository before pushing", () => {
