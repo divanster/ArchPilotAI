@@ -41,7 +41,7 @@ INVALID_ACTIONS = "invalid_actions"
 REPEATED_FAILURE = "repeated_failure"
 REASONING_EXHAUSTED = "reasoning_budget_exhausted"
 
-INVALID_CODES = frozenset({"invalid_shape", "invalid_args"})
+INVALID_CODES = frozenset({"invalid_json", "invalid_shape", "invalid_args"})
 INVALID_ACTIONS_LIMIT = 2
 REPEAT_SIGNATURE_LIMIT = 2
 
@@ -247,10 +247,18 @@ class RoutingState:
         return cost
 
     def observe(
-        self, action: str, error_code: str | None, result: Mapping[str, Any], *, changed: bool
+        self,
+        action: str,
+        error_code: str | None,
+        result: Mapping[str, Any],
+        *,
+        changed: bool,
+        malformed: bool = False,
     ) -> None:
-        """What a step showed: updates the escalation triggers and the next call's type."""
-        self.invalid_streak = self.invalid_streak + 1 if error_code in INVALID_CODES else 0
+        """What a step showed: updates the escalation triggers and the next call's type.
+        `malformed`: the reply broke the one-object format although an action in it ran."""
+        invalid = error_code in INVALID_CODES or malformed
+        self.invalid_streak = self.invalid_streak + 1 if invalid else 0
         if self.invalid_streak >= INVALID_ACTIONS_LIMIT:
             self.escalate(INVALID_ACTIONS)
         sigs = signatures(result)

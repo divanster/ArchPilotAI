@@ -375,34 +375,51 @@ def test_different_errors_or_a_success_reset_the_repeat_count(
     assert run["status"] == "finished"
 
 
-def test_reading_the_same_unchanged_file_twice_in_a_row_returns_a_note(
+def test_an_unchanged_file_still_in_the_visible_results_returns_a_note(
     client: TestClient, world: World
 ) -> None:
     run, provider = play(
         client,
         world,
         [
-            write("src/r.py", "a = 1\n"),
-            action("read_file", path="src/r.py"),
-            action("read_file", path="src/r.py"),  # in a row, unchanged: a note
-            action("edit_file", path="src/r.py", search="a = 1", replace="a = 2"),
-            action("read_file", path="src/r.py"),  # changed since: the content
+            write("src/r.py", "a = 1\nb = 2\n"),
+            action("read_file", path="src/r.py"),  # step 2
             action("list_files"),
-            action("read_file", path="src/r.py"),  # not in a row: the content
+            action("read_file", path="src/r.py", start_line=2),  # step 4, sees step 2: note
+            action("read_file", path="src/r.py", start_line=2),  # asked again: the content
+            action("edit_file", path="src/r.py", search="a = 1", replace="a = 3"),
+            action("read_file", path="src/r.py"),  # step 7, changed since: the content
+            action("list_files"),
+            action("list_files"),
+            action("list_files"),
+            action("read_file", path="src/r.py"),  # step 11, step 7 left the 3 results
             finish(),
         ],
     )
     assert run["status"] == "finished", run
     summaries = [s["result_summary"] for s in run["steps"] if s["action"] == "read_file"]
     assert summaries == [
+        "read 2 line(s)",
+        "already read, unchanged (2 lines)",
         "read 1 line(s)",
-        "already read, unchanged",
-        "read 1 line(s)",
-        "read 1 line(s)",
+        "read 2 line(s)",
+        "read 2 line(s)",
     ]
-    after_repeat = provider.requests[3].prompt
-    assert "Already read, unchanged: you read these lines in the previous step" in after_repeat
-    assert '\\"unchanged\\": true' in after_repeat
+    after_note = provider.requests[4].prompt
+    assert "Already read, unchanged: you read these lines in a recent step" in after_note
+    assert '\\"unchanged\\": true' in after_note
+
+
+def test_a_noisy_reply_runs_its_first_action_and_says_one_action_per_reply(
+    client: TestClient, world: World
+) -> None:
+    noisy = "Sure. " + action("list_files") + "\n" + write("src/x.py")
+    run, provider = play(client, world, [write("src/a.py"), noisy, finish()])
+    assert run["status"] == "finished", run
+    second = run["steps"][1]
+    assert (second["action"], second["status"]) == ("list_files", "ok")
+    assert [s["path"] for s in run["steps"] if s["action"] == "write_file"] == ["src/a.py"]
+    assert "One action per reply" in provider.requests[2].prompt
 
 
 def test_user_stop_between_steps(client: TestClient, engine: Engine, world: World) -> None:
@@ -709,6 +726,28 @@ def test_parse_action_edge_cases() -> None:
             max_chars=500,
         )
     assert secret not in str(echo.value)
+
+
+def test_parse_action_runs_the_first_valid_action_of_a_noisy_reply() -> None:
+    def parse(raw: str) -> Any:
+        return parse_action(raw, finish_reason="stop", max_chars=2000)
+
+    two = parse(
+        '{"action": "read_file", "args": {"path": "a.py"}}\n'
+        '{"action": "write_file", "args": {"path": "b.py", "content": "x"}}'
+    )
+    assert (two.name, two.args.path, two.salvaged) == ("read_file", "a.py", True)
+    talk = parse('I will list them now: {"action": "list_files", "args": {}} then edit.')
+    assert (talk.name, talk.salvaged) == ("list_files", True)
+    first_bad = parse('{"plan": [1, 2]} {"action": "nope"} {"action": "finish", "args": {}}')
+    assert (first_bad.name, first_bad.salvaged) == ("finish", True)
+    assert parse('{"action": "list_files"}').salvaged is False
+    with pytest.raises(ActionError) as none_valid:
+        parse('text {"action": "nope"} {"action": "nope"}')
+    assert none_valid.value.code == "unknown_action"
+    with pytest.raises(ActionError) as no_json:
+        parse("I am thinking {not json")
+    assert no_json.value.code == "invalid_json"
 
 
 def test_draft_changes() -> None:

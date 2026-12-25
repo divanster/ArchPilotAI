@@ -45,10 +45,41 @@ class AgentCall:
     criteria: list[str] | None = None
     # The skill catalog of the run (fixed at its start); None means no skills.
     skills: Any = None
-    # The run's previous step when it was a read_file: (path, start, end, content hash).
-    last_read: tuple[str, int, int, str] | None = None
-    # Set by read_file to what this step read; the service keeps it for the next step.
-    read_key: tuple[str, int, int, str] | None = None
+    # What the run has read so far (kept by the service across steps); None: no memory.
+    reads: "ReadMemory | None" = None
+    # The step's expected-files line (files_progress), added to an "already read" note.
+    files_progress: str | None = None
+
+
+ReadKey = tuple[str, int, int, str]  # path, first line, last line, content hash
+
+
+@dataclass
+class ReadMemory:
+    """The file ranges a run has read: the content hash they had and the step that read them."""
+
+    window: int = (
+        3  # how many recent step results the model still sees (agent_context_last_results)
+    )
+    seen: list[tuple[ReadKey, int]] = field(default_factory=list)
+    step: int = 0
+    noted: ReadKey | None = None  # this step answered a read with "already read"
+    noted_before: ReadKey | None = None  # the previous step did
+
+    def begin_step(self, step: int) -> None:
+        self.step = step
+        self.noted_before, self.noted = self.noted, None
+
+    def covers(self, key: ReadKey) -> bool:
+        """The same unchanged lines were read in a step whose result the model still sees."""
+        path, start, end, digest = key
+        return any(
+            p == path and h == digest and s <= start and end <= e and self.step - at <= self.window
+            for (p, s, e, h), at in self.seen
+        )
+
+    def remember(self, key: ReadKey) -> None:
+        self.seen = [(k, at) for k, at in self.seen if k != key] + [(key, self.step)]
 
 
 SKILL_NOTE = (
@@ -132,15 +163,28 @@ def read_file(call: AgentCall, a: Any) -> dict[str, Any]:
     lines = file.content.splitlines()
     start = a.start_line or 1
     end = min(a.end_line or len(lines), len(lines))
-    call.read_key = (a.path, start, end, content_hash(file.content))
-    if call.last_read == call.read_key:
+    key = (a.path, start, end, content_hash(file.content))
+    memory = call.reads
+    # An unchanged range whose earlier read the model still sees is answered with a note; once
+    # that result has left its context (or it asks again right after a note) it gets the content.
+    if memory is not None and memory.covers(key) and memory.noted_before != key:
+        memory.noted = key
+        note = (
+            "Already read, unchanged: you read these lines in a recent step (its result is "
+            "still in last_results) and the file has not changed since; use that content "
+            "instead of reading it again. If you cannot see it, read the same lines again in "
+            "your next step."
+        )
+        if call.files_progress:
+            note += " Progress: " + call.files_progress + "."
         return {
-            "summary": "already read, unchanged",
+            "summary": f"already read, unchanged ({len(lines)} lines)",
             "path": a.path,
             "unchanged": True,
-            "note": "Already read, unchanged: you read these lines in the previous step and the "
-            "file has not changed since; use that content instead of reading it again.",
+            "note": note,
         }
+    if memory is not None:
+        memory.remember(key)
     text = "\n".join(lines[start - 1 : end]) if lines else ""
     body = cut(text, MAX_READ_CHARS)
     return {

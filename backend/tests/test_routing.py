@@ -192,6 +192,13 @@ def test_invalid_actions_must_be_consecutive() -> None:
     assert state.route().tier == r.LIGHT
 
 
+def test_invalid_json_and_salvaged_replies_count_toward_escalation() -> None:
+    state = r.RoutingState(policy(), DEFAULT)
+    state.observe("invalid", "invalid_json", {}, changed=False)
+    state.observe("read_file", None, {}, changed=False, malformed=True)
+    assert state.route().detail == r.INVALID_ACTIONS
+
+
 FINDING = {"findings": [{"tool": "ruff", "file": "a.py", "code": "F401", "scope": "changed"}]}
 CI_FAILURE = {"new": [{"name": "test_x", "file": "t.py", "category": "assertion"}]}
 

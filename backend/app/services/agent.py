@@ -12,6 +12,7 @@ from app.domain.agent import (
     CONVERGENCE_LIMIT,
     MAX_NOTE_FINDINGS,
     MAX_SUMMARY_CHARS,
+    ONE_ACTION_NOTE,
     REPEAT_LIMIT,
     RESPONSE_CHARS_PER_TOKEN,
     Action,
@@ -24,6 +25,7 @@ from app.domain.agent import (
     build_context,
     cut,
     dump,
+    files_progress,
     parse_action,
     write_problem,
 )
@@ -67,7 +69,7 @@ from app.repositories.agent import AgentRepository
 from app.repositories.checklist import ChecklistRepository
 from app.repositories.patch import PatchRepository
 from app.services.agent_hooks import HookInput, get_hooks
-from app.services.agent_tools import AgentCall, draft_signature, static_check_data
+from app.services.agent_tools import AgentCall, ReadMemory, draft_signature, static_check_data
 from app.services.ci_execution import CIError, _scrub, check_ci_branch
 from app.services.ci_loop import (
     APPROVAL,
@@ -221,7 +223,7 @@ class AgentService:
         self._embedder = embedder
         self._checklists = checklists
         self._step_runs: dict[uuid.UUID, StepRun] = {}
-        self._last_read: dict[uuid.UUID, tuple[str, int, int, str]] = {}
+        self._reads: dict[uuid.UUID, ReadMemory] = {}
         self._provider = provider
         self._tests = tests or TestRunner(
             UnavailableExecutionProvider(),
@@ -429,7 +431,7 @@ class AgentService:
         if not keep:
             self._agents.drop_draft(run.project_id, run.id)
         self._step_runs.pop(run.id, None)
-        self._last_read.pop(run.id, None)
+        self._reads.pop(run.id, None)
         self._run_skills.pop(run.id, None)
         self._agents.commit()
         logger.info(
@@ -607,6 +609,7 @@ class AgentService:
                     time_limit_seconds=run.time_limit_seconds,
                     changed=[{"path": c.path, "change": c.change} for c in changes],
                     path_count=len(draft.live()),
+                    files_progress=self._files_progress(run.id, draft),
                 ),
                 self._config.context_chars,
                 self._config.last_results,
@@ -676,6 +679,7 @@ class AgentService:
             error: ActionError | None = None
             done = False
             hook_log: list[dict[str, str]] = []
+            salvaged = False
             try:
                 action = parse_action(
                     response.text,
@@ -684,6 +688,7 @@ class AgentService:
                     arg_models=tool_models,
                 )
                 action_name = action.name
+                salvaged = action.salvaged
                 path = cut(str(getattr(action.args, "path", "") or ""), 300) or None
                 tool = get_registry().get("agent", action.name)
                 args = tool.log_args(action.args) if tool.log_args else {}
@@ -710,6 +715,9 @@ class AgentService:
                     action_name = exc.tool
                 path = path or (cut(exc.path, 300) if exc.path else None)
                 result = {"error": exc.code, "message": str(exc), **exc.data}
+            if salvaged:
+                result["format"] = ONE_ACTION_NOTE
+                args = {**args, "salvaged": True}
             if ci is not None and error is None and not done:
                 feed = self._ci_after_action(ci, action_name, draft)
                 if feed is not None:
@@ -761,6 +769,7 @@ class AgentService:
                 error.code if error else None,
                 result,
                 changed=bool(draft.changes()),
+                malformed=salvaged,
             )
             if done:
                 reason = GREEN if ci is not None else "finished"
@@ -885,6 +894,15 @@ class AgentService:
             return dict(cache["data"])
         assert ci.call is not None
         return static_check_data(ci.call)  # ActionError("checks_unavailable") goes to the model
+
+    def _files_progress(self, run_id: uuid.UUID, draft: Draft) -> str | None:
+        """The expected-files line of a checklist step run; None for other runs."""
+        step_run = self._step_runs.get(run_id)
+        if step_run is None or not step_run.expected:
+            return None
+        missing, undeleted = incomplete_files(step_run.expected, draft.live().keys())
+        tracked = [f for f in step_run.expected if f.source in ("new", "delete")]
+        return files_progress(missing, undeleted, len(tracked))
 
     def _ci_gate(self, ci: _CIRun, draft: Draft) -> None:
         """No CI push while the step's expected files are incomplete: raises ActionError."""
@@ -1553,8 +1571,10 @@ class AgentService:
         )  # fmt: skip
         call.criteria = self._criteria(run)
         call.skills = self.run_skills(run)
-        # Only the immediately previous step counts as "read twice in a row".
-        call.last_read = self._last_read.pop(run.id, None)
+        reads = self._reads.setdefault(run.id, ReadMemory(window=self._config.last_results))
+        reads.begin_step(run.steps_taken + 1)
+        call.reads = reads
+        call.files_progress = self._files_progress(run.id, draft)
         if check_cache is not None:
             call.check_cache = check_cache
         ci = self._ci.get(run.id)
@@ -1581,8 +1601,6 @@ class AgentService:
                     data=blocked.data,
                 )
         result = tool.handler(call, action.args)
-        if call.read_key is not None:
-            self._last_read[run.id] = call.read_key
         if action.name != "finish":
             after = hooks.run("after_action", action.name, ctx, disabled_hooks)
             log += after.log

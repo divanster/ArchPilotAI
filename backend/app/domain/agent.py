@@ -198,10 +198,36 @@ ARG_MODELS: dict[str, type[_Args]] = {
 }
 
 
+ONE_ACTION_NOTE = (
+    "One action per reply: answer with exactly one JSON object and nothing around it. Only the "
+    "first valid action of your last reply was executed; the rest was ignored."
+)
+MAX_SALVAGE_OBJECTS = 20
+
+
 @dataclass(frozen=True)
 class Action:
     name: str
     args: Any  # the validated _Args model of that action
+    # The reply held more than this one JSON object (several objects, or text around one).
+    salvaged: bool = False
+
+
+def _json_objects(text: str) -> list[dict[str, Any]]:
+    """The top-level JSON objects found in free text, in order (bounded)."""
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    at = text.find("{")
+    while at != -1 and len(found) < MAX_SALVAGE_OBJECTS:
+        try:
+            value, end = decoder.raw_decode(text, at)
+        except (ValueError, RecursionError):
+            at = text.find("{", at + 1)
+            continue
+        if isinstance(value, dict):
+            found.append(value)
+        at = text.find("{", end)
+    return found
 
 
 def parse_action(
@@ -213,6 +239,8 @@ def parse_action(
 ) -> Action:
     """The one action in a model reply, or an ActionError with a fixed message.
 
+    A reply with several JSON objects, or text around one, runs its first valid action and is
+    marked `salvaged` (the caller tells the model: one action per reply).
     `arg_models` are the argument models of the tools the caller may use (the registry's)."""
     models = ARG_MODELS if arg_models is None else arg_models
     if finish_reason == "length":
@@ -226,7 +254,23 @@ def parse_action(
     try:
         data = json.loads(text)
     except (ValueError, RecursionError):
-        raise ActionError("invalid_json") from None
+        candidates = _json_objects(text)
+        if not candidates:
+            raise ActionError("invalid_json") from None
+        first_error: ActionError | None = None
+        for candidate in candidates:
+            try:
+                action = _validated(candidate, models)
+            except ActionError as exc:
+                first_error = first_error or exc
+                continue
+            return Action(action.name, action.args, salvaged=True)
+        assert first_error is not None
+        raise first_error from None
+    return _validated(data, models)
+
+
+def _validated(data: Any, models: Mapping[str, type[BaseModel]]) -> Action:
     if not isinstance(data, dict) or not isinstance(data.get("action"), str):
         raise ActionError("invalid_shape")
     name = data["action"]
@@ -384,6 +428,19 @@ class ContextInput:
     path_count: int = 0
     decisions: dict[str, Any] = field(default_factory=dict)
     feedback: dict[str, Any] = field(default_factory=dict)
+    # A checklist step run's expected files: done / missing (see files_progress).
+    files_progress: str | None = None
+
+
+def files_progress(missing: Sequence[str], undeleted: Sequence[str], total: int) -> str:
+    """One short line: how many of a step's expected files are done, and which are not."""
+    left = len(missing) + len(undeleted)
+    line = f"expected files: {total - left}/{total} done"
+    if missing:
+        line += "; missing: " + ", ".join(missing)
+    if undeleted:
+        line += "; still to delete: " + ", ".join(undeleted)
+    return line if left else line + "; all present"
 
 
 def build_context(ctx: ContextInput, budget_chars: int, last_results: int) -> dict[str, Any]:
@@ -391,16 +448,19 @@ def build_context(ctx: ContextInput, budget_chars: int, last_results: int) -> di
     recent = list(ctx.steps[-last_results:]) if last_results else []
     older = list(ctx.steps[: len(ctx.steps) - len(recent)])
     summary = [step_line(s) for s in older[-40:]]
+    progress: dict[str, Any] = {
+        "step": ctx.step_no,
+        "max_steps": ctx.max_steps,
+        "tokens_left": max(ctx.token_budget - ctx.tokens_used, 0),
+        "seconds_left": max(int(ctx.time_limit_seconds - ctx.elapsed_seconds), 0),
+    }
+    if ctx.files_progress:
+        progress["files"] = ctx.files_progress
     base: dict[str, Any] = {
         **ctx.decisions,
         **ctx.feedback,
         "task": ctx.brief,
-        "progress": {
-            "step": ctx.step_no,
-            "max_steps": ctx.max_steps,
-            "tokens_left": max(ctx.token_budget - ctx.tokens_used, 0),
-            "seconds_left": max(int(ctx.time_limit_seconds - ctx.elapsed_seconds), 0),
-        },
+        "progress": progress,
         "draft": {"files_total": ctx.path_count, "changed": ctx.changed[:50]},
         "earlier_steps": summary,
         "earlier_steps_omitted": max(len(older) - len(summary), 0),

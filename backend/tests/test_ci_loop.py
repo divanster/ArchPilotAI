@@ -947,6 +947,11 @@ def test_ci_waits_until_the_step_has_its_expected_files(
     assert "missing files: tests/test_invoice.py" in after_first
     assert "nothing was pushed" in after_first
     assert "missing files: tests/test_invoice.py" in provider.requests[3].prompt  # finish refused
+    # The expected-files progress line: in the first message and after every step.
+    assert f"expected files: 0/2 done; missing: {INVOICE}, {TEST_FILE}" in (
+        provider.requests[0].prompt
+    )
+    assert f"expected files: 1/2 done; missing: {TEST_FILE}" in provider.requests[3].prompt
 
 
 def test_a_default_branch_equal_to_the_ci_branch_is_never_pushed(
