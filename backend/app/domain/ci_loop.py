@@ -29,6 +29,7 @@ TERMINAL_REASONS = (
     "ci_unavailable",
     "ci_timeout",
     "approval_revoked",
+    "approval_timeout",
     "reasoning_budget_exhausted",
     "heavy_call_limit",
     "cost_limit",
@@ -47,6 +48,8 @@ PATCH_ON_STOP = frozenset(
     }
 )
 CONVERGENCE_ITERATIONS = 3
+LOG_TAIL_CHARS = 4_000
+LOG_SIGNATURE_LINES = 40
 EDIT_ACTIONS = frozenset({"edit_file", "write_file", "delete_file"})
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 MAX_FEED_FAILURES = 20
@@ -75,6 +78,9 @@ _WORKSPACE = (
     re.compile(r"^/github/workspace/"),
 )
 _EXCEPTION = re.compile(r"^\s*([A-Za-z_][\w.]*(?:Error|Exception|Failure|Exit|Interrupt))\b")
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]")
+# GitHub Actions prefixes every log line with its time; dropped so equal logs compare equal.
+_LOG_TIME = re.compile(r"(?m)^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 
 
 def normalize_path(path: str | None) -> str:
@@ -105,6 +111,26 @@ def error_category(outcome: str, message: str) -> str:
     """The outcome and, when the message starts with one, the exception type."""
     found = _EXCEPTION.match(message)
     return f"{outcome}:{found.group(1).rsplit('.', 1)[-1]}" if found else outcome
+
+
+def log_tail(text: str, cap: int = LOG_TAIL_CHARS) -> str:
+    """The end of a CI job log: ANSI escapes and line timestamps removed, at most `cap` chars,
+    starting on a whole line when one fits. The caller scrubs the token first."""
+    clean = _LOG_TIME.sub("", _ANSI.sub("", text.replace("\r\n", "\n"))).strip()
+    if cap <= 0:
+        return ""
+    if len(clean) <= cap:
+        return clean
+    cut = clean[-cap:]
+    start = cut.find("\n")
+    return cut[start + 1 :] if 0 <= start < len(cut) - 1 else cut
+
+
+def log_signature(tail: str) -> str:
+    """The last lines of a log tail, normalised: volatile ids, durations and line numbers
+    do not make two logs differ."""
+    lines = [normalize_message(line) for line in tail.splitlines()[-LOG_SIGNATURE_LINES:]]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
 
 
 def failure_signature(case: CaseResult) -> str:

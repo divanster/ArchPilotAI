@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.api import deps
 from app.domain.checklist import (
     GROUP_MAX_CRITERIA,
+    MAX_GOAL_CHARS,
     MAX_STEPS,
     Candidates,
     ChecklistInvalidError,
@@ -27,6 +28,7 @@ from app.domain.checklist import (
     step_warnings,
     validate_checklist,
 )
+from app.domain.patch import has_secret
 from app.llm.contracts import LLMRequest, LLMResponse
 from app.llm.exceptions import LLMUnavailableError
 from app.llm.fake_provider import FakeLLMProvider
@@ -466,6 +468,35 @@ def test_bootstrap_never_modifies_existing_files() -> None:
     assert "manage.py" not in {f.path for f in step.expected_files}
     assert "manage.py" in step.discovery_note
     assert all(f.source == "new" for f in step.expected_files)
+
+
+def test_bootstrap_settings_must_import_without_environment_variables() -> None:
+    goal = bootstrap_step("shop").goal
+    assert "NO environment variables" in goal and "DEBUG defaults to False" in goal
+    assert "database defaults to SQLite" in goal
+    suggested = 'SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "changeme")\n'
+    assert suggested.split(" = ", 1)[1].strip() in goal
+    assert not has_secret("config/settings.py", suggested)  # the secret scanner accepts it
+
+
+def test_bootstrap_moves_a_root_models_py_into_a_known_app() -> None:
+    step = bootstrap_step("atlas", existing=["models.py", "README.md"])
+    files = {(f.path, f.source) for f in step.expected_files}
+    assert {("models.py", "repository"), ("atlas/models.py", "new")} <= files
+    assert "Move the root models.py to atlas/models.py with its content unchanged" in step.goal
+    assert "'atlas' to INSTALLED_APPS" in step.goal and len(step.goal) <= MAX_GOAL_CHARS
+    assert step.goal.endswith("Verification command: pytest.")
+    later = {"key": "S-01", "title": "x", "goal": "g", "acceptance_criteria": CRITERIA}
+    known = {"models.py": "repository", "README.md": "repository"}
+    ok = validate_checklist(
+        [step.as_json(), {**later, "depends_on": ["S-000"]}], [], CRITERIA, known=known
+    )
+    assert ("models.py", "repository") in {(f.path, f.source) for f in ok.steps[0].expected_files}
+    # No move without a label, or when the app already has its models.
+    for label, existing in ((None, ["models.py"]), ("atlas", ["models.py", "atlas/models.py"])):
+        other = bootstrap_step(label, existing=existing)
+        assert "models.py" not in {f.path for f in other.expected_files}
+        assert "Move the root models.py" not in other.goal
 
 
 def django_decision(client: TestClient, world: World, reason: str = "team standard") -> None:

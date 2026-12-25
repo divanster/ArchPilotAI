@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.api import deps
 from app.core.config import get_settings
 from app.domain.ci_loop import (
+    LOG_TAIL_CHARS,
     Batch,
     Convergence,
     ImportMap,
@@ -28,6 +29,8 @@ from app.domain.ci_loop import (
     classify,
     failure_signature,
     is_green,
+    log_signature,
+    log_tail,
     normalize_message,
     normalize_path,
     protected,
@@ -116,6 +119,7 @@ class LoopGitHub:
         self.runs: dict[int, dict[str, Any]] = {}
         self.hang_from: int | None = None  # workflow runs from this index never complete
         self.pulls: list[dict[str, Any]] = []
+        self.logs: dict[int, str] = {}  # workflow run number -> its job log
         self.fail: dict[tuple[str, str], tuple[int, int]] = {}  # key -> (from call n, status)
         self.calls: dict[tuple[str, str], int] = {}
 
@@ -141,6 +145,9 @@ class LoopGitHub:
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         method, full = request.method, str(request.url)
+        if full.startswith(STORAGE + "/logs/"):
+            number = int(request.url.path.removeprefix("/logs/").removesuffix(".txt"))
+            return httpx.Response(200, content=self.logs.get(number, "").encode())
         if full.startswith(STORAGE + "/"):
             number = int(request.url.path.strip("/").removesuffix(".zip"))
             return httpx.Response(200, content=zipped({"junit.xml": self.runs[number]["xml"]}))
@@ -207,10 +214,14 @@ class LoopGitHub:
                 if r["head_sha"] == sha
             ]
             return httpx.Response(200, json={"workflow_runs": listed})
-        matched = re.fullmatch(r"/actions/runs/(\d+)(/cancel|/artifacts)?", path)
+        matched = re.fullmatch(r"/actions/runs/(\d+)(/cancel|/artifacts|/jobs)?", path)
         if matched:
             number, tail = int(matched.group(1)), matched.group(2)
             found = self.runs[number]
+            if tail == "/jobs":
+                return httpx.Response(
+                    200, json={"jobs": [{"id": number, "conclusion": found["conclusion"]}]}
+                )
             if tail == "/cancel" and method == "POST":
                 found["cancelled"] = True
                 return httpx.Response(202, json={})
@@ -234,6 +245,11 @@ class LoopGitHub:
         matched = re.fullmatch(r"/actions/artifacts/(\d+)/zip", path)
         if matched:
             return httpx.Response(302, headers={"location": f"{STORAGE}/{matched.group(1)}.zip"})
+        matched = re.fullmatch(r"/actions/jobs/(\d+)/logs", path)
+        if matched:
+            return httpx.Response(
+                302, headers={"location": f"{STORAGE}/logs/{matched.group(1)}.txt"}
+            )
         if method == "GET" and path == "/pulls":
             return httpx.Response(200, json=self.pulls)
         return httpx.Response(599, json={"message": f"unexpected {method} {path}"})
@@ -782,7 +798,55 @@ def test_an_unanswered_approval_times_out_without_any_request(
     h.config = LoopConfig(poll=0.01, ci_timeout=5, approval_timeout=0.2)
     model([write(INVOICE, invoice())])
     run = finished(client, world, h, start(client, world))
-    assert run["stop_reason"] == "approval_revoked" and h.gh.requests == []
+    assert (run["status"], run["stop_reason"]) == ("stopped", "approval_timeout"), run
+    assert h.gh.requests == []
+
+
+def test_log_tail_drops_ansi_and_timestamps_and_keeps_the_end() -> None:
+    def log(stamp: str, took: str) -> str:
+        filler = "".join(f"{stamp} Collecting package-{n}\r\n" for n in range(400))
+        return (
+            filler + f"{stamp} \x1b[31mE   ModuleNotFoundError: No module named 'django'\x1b[0m\n"
+            f"{stamp} ##[error]Process completed with exit code 1 after {took}.\n"
+        )
+
+    one = log_tail(log("2026-12-25T10:00:00.1234567Z", "3.2s"))
+    two = log_tail(log("2026-12-25T11:59:59.0000001Z", "41 ms"))
+    assert len(one) <= LOG_TAIL_CHARS and one.startswith("Collecting package-")
+    assert "\x1b" not in one and "2026-12-25T" not in one
+    assert one.endswith("##[error]Process completed with exit code 1 after 3.2s.")
+    assert "No module named 'django'" in one and "\r" not in one
+    assert log_signature(one) == log_signature(two)
+    assert log_signature(one) != log_signature(one.replace("django", "pytest_django"))
+
+
+def test_a_failed_job_without_a_report_feeds_its_log_and_a_repeat_is_not_converging(
+    client: TestClient, engine: Engine, world: World, h: Harness
+) -> None:
+    approved_two_steps(client, engine, world)
+    h.gh.reports = [("success", report(OK)), ("failure", None)]
+    for number, stamp in ((1001, "2026-12-25T10:00:00Z"), (1002, "2026-12-25T10:05:00Z")):
+        h.gh.logs[number] = (
+            "x" * 6000 + f"\n{stamp} \x1b[31mERROR: settings failed, token {PAT}\x1b[0m\n"
+            f"{stamp} django.core.exceptions.ImproperlyConfigured: SECRET_KEY\n"
+        )
+    provider = model([write(INVOICE, invoice()), extend("\nA = 1\n"), extend("\nB = 2\n")])
+    run_id = start(client, world)
+    approve(client, world, run_id)
+    run = finished(client, world, h, run_id)
+    assert (run["status"], run["stop_reason"]) == ("stopped", "not_converging"), run
+    assert len(h.gh.dispatches()) == 3  # baseline + 2 iterations with the same log
+    assert len(h.gh.sent("GET", "/logs")) == 2
+    stored = [i for i in loop_rows(engine, run_id, ITERATION) if not i.get("baseline")]
+    assert [i["report"] for i in stored] == [False, False]
+    tail = stored[0]["log_tail"]
+    assert len(tail) <= LOG_TAIL_CHARS and "\x1b" not in tail and PAT not in tail
+    assert tail.startswith("ERROR: settings failed")  # the cut 6000-char line is dropped
+    assert tail.endswith("ImproperlyConfigured: SECRET_KEY") and "token ***" in tail
+    seen = provider.requests[1].prompt
+    assert "job_log_tail" in seen and "ImproperlyConfigured: SECRET_KEY" in seen
+    assert all(PAT not in r.prompt for r in provider.requests)
+    assert loop_rows(engine, run_id, CHECKPOINT)[-1]["last_log_sig"] == log_signature(tail)
 
 
 def test_a_default_branch_equal_to_the_ci_branch_is_never_pushed(

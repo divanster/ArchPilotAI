@@ -34,6 +34,7 @@ MAX_GOAL_CHARS = 1000
 MAX_REASON_CHARS = 500
 MAX_NOTE_CHARS = 300
 MAX_FILES_PER_STEP = 8  # a revision with more is refused
+MAX_BOOTSTRAP_FILES = MAX_FILES_PER_STEP + 2  # S-000 may also move a root models.py into the app
 MAX_RELATED_PER_STEP = 5
 TITLE_CUT = 100
 # The deterministic build stays within the quality limits below.
@@ -387,8 +388,11 @@ def bootstrap_step(app_label: str | None, existing: Collection[str] = ()) -> Ste
     """The S-000 "Project skeleton" step of a repository without the decided Django project.
 
     Files that already exist are left out: the step only creates, it never edits an accepted
-    file. The app label comes from the decisions; when absent the notes ask for it.
+    file, except one move: a root models.py goes into the app (content unchanged) when the app
+    label is known. The app label comes from the decisions; when absent the notes ask for it.
     """
+    present = set(existing)
+    move = bool(app_label) and "models.py" in present and f"{app_label}/models.py" not in present
     wanted = [
         "manage.py",
         "config/__init__.py",
@@ -398,8 +402,12 @@ def bootstrap_step(app_label: str | None, existing: Collection[str] = ()) -> Ste
         "pytest.ini",
         "tests/test_settings_smoke.py",
     ]
-    present = set(existing)
     files = tuple(ExpectedFile(p, "new") for p in wanted if p not in present)
+    if move:
+        files += (
+            ExpectedFile("models.py", "repository"),
+            ExpectedFile(f"{app_label}/models.py", "new"),
+        )
     kept = [p for p in wanted if p in present]
     notes = []
     if not app_label:
@@ -409,16 +417,28 @@ def bootstrap_step(app_label: str | None, existing: Collection[str] = ()) -> Ste
         )
     if kept:
         notes.append(f"Existing files stay unchanged: {', '.join(kept)}.")
+    if move:
+        models = (
+            f"Move the root models.py to {app_label}/models.py with its content unchanged (delete "
+            f"the root file) and add '{app_label}' to INSTALLED_APPS. "
+        )
+    else:
+        models = (
+            "An existing models.py moves into the app only as an intentional change listed in "
+            "this step with a reason. "
+        )
     goal = (
         "Create the Django project skeleton: manage.py, a settings package (config) that reads "
         "secrets only from environment variables and holds no secret value, "
         + (f"the app {app_label}, " if app_label else "")
         + "requirements.txt with pinned major versions (django, pytest, pytest-django), pytest.ini "
-        "with DJANGO_SETTINGS_MODULE, and one smoke test that loads the settings. Tests use SQLite "
-        "unless the decisions say otherwise. Do not modify existing accepted files except to add "
-        "imports or registrations the app needs; an existing models.py moves into the app only "
-        "as an intentional change listed in this step with a reason. "
-        "Verification command: pytest."
+        "with DJANGO_SETTINGS_MODULE, and one smoke test that loads the settings. The settings "
+        "must import with NO environment variables set: SECRET_KEY falls back to a development-"
+        'only placeholder (os.environ.get("DJANGO_SECRET_KEY", "changeme")), DEBUG defaults to '
+        "False and the database defaults to SQLite. Do not "
+        "modify existing accepted files except to add imports or registrations the app needs. "
+        + models
+        + "Verification command: pytest."
     )
     return Step(
         key=BOOTSTRAP_KEY,
@@ -713,10 +733,9 @@ def validate_checklist(
                     source = known[path]
             if all(f.path != path for f in files):
                 files.append(ExpectedFile(path, source))
-        if len(files) > MAX_FILES_PER_STEP:
-            problems.append(
-                Problem("too_many_files", f"{key}: at most {MAX_FILES_PER_STEP} files", key)
-            )
+        limit = MAX_BOOTSTRAP_FILES if key == BOOTSTRAP_KEY else MAX_FILES_PER_STEP
+        if len(files) > limit:
+            problems.append(Problem("too_many_files", f"{key}: at most {limit} files", key))
         depends: list[str] = []
         for dep in item.get("depends_on", []) or []:
             dep = str(dep)

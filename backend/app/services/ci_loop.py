@@ -37,6 +37,8 @@ from app.domain.ci_loop import (
     approval_problem,
     classify,
     is_green,
+    log_signature,
+    log_tail,
     resume_problems,
 )
 from app.domain.execution import (
@@ -465,6 +467,7 @@ class _Report:
     url: str
     conclusion: str
     cases: list[Any] | None
+    log_tail: str | None = None
 
 
 @dataclass
@@ -486,6 +489,7 @@ class LoopRun:
     previous_failing: list[str] = field(default_factory=list)
     seen_runs: set[int] = field(default_factory=set)
     last_sig: str | None = None
+    last_log_sig: str | None = None
     last: Validation | None = None
     green_sig: str | None = None
     terminal: str | None = None
@@ -518,6 +522,7 @@ class LoopRun:
         self.previous_failing = list(data.get("previous_failing") or [])
         self.seen_runs = {int(r) for r in data.get("seen_runs") or []}
         self.fixed = list(data.get("fixed") or [])
+        self.last_log_sig = data.get("last_log_sig")
         _set(self.live, iteration=self.iteration, commit=self.head)
 
     def _branch(self, target: CITarget) -> str:
@@ -629,9 +634,11 @@ class LoopRun:
                 stopped = self.live.cancelled
             if stopped:
                 return self._end("cancelled", "Stopped while waiting for the CI approval")
+            if self.revoked():
+                return self._end("approval_revoked", "The CI branch push was not approved")
             if self.clock() >= self.deadline:
                 return self._end("time_limit", "The run's time limit was reached")
-            return self._end("approval_revoked", "The CI branch push was not approved")
+            return self._end("approval_timeout", "No answer to the CI branch push approval")
         client, own = self.loop.client()
         api = self.loop.api(
             target,
@@ -725,6 +732,11 @@ class LoopRun:
             "report": report.cases is not None,
             **result.model_feed(),
         }
+        if report.log_tail:
+            feed["job_log_tail"] = report.log_tail
+        log_sig = log_signature(report.log_tail) if report.log_tail else None
+        same_log = log_sig is not None and log_sig == self.last_log_sig
+        self.last_log_sig = log_sig
         self.latest = _stored(result, report, self.iteration, commit, green)
         add_row(self.agents, self.project_id, self.run_id, ITERATION, self.latest)
         update_row(
@@ -736,6 +748,7 @@ class LoopRun:
             previous_failing=self.previous_failing[:500],
             seen_runs=sorted(self.seen_runs),
             fixed=self.fixed[:200],
+            last_log_sig=self.last_log_sig,
         )
         _set(self.live, phase="green" if green else "failing", iteration=self.iteration)
         validation = Validation("green" if green else "failing", feed)
@@ -743,6 +756,13 @@ class LoopRun:
         if green:
             self.green_sig = draft_sig
             return validation
+        if same_log:
+            ended = self._end(
+                NOT_CONVERGING,
+                "The same CI job log without a test report appeared in 2 iterations in a row",
+            )
+            ended.feed.update(feed)
+            return ended
         if self.convergence.not_converging():
             ended = self._end(
                 NOT_CONVERGING,
@@ -794,6 +814,7 @@ class LoopRun:
                 "previous_failing": self.previous_failing[:500],
                 "seen_runs": sorted(self.seen_runs),
                 "fixed": self.fixed[:200],
+                "last_log_sig": self.last_log_sig,
             },
         )
 
@@ -922,7 +943,36 @@ class LoopRun:
                 cases = parse_junit(xml)
             except ValueError:
                 cases = None
-        return _Report(number, url, conclusion, cases)
+        tail = None
+        if cases is None and conclusion != "success":
+            tail = self._job_log(api, target, number)
+        return _Report(number, url, conclusion, cases, tail)
+
+    def _job_log(self, api: _Api, target: CITarget, number: int) -> str | None:
+        """The scrubbed tail of the failed job's log; None when it cannot be read."""
+        try:
+            listing = api.json(
+                api.call(
+                    "GET",
+                    f"actions/runs/{number}/jobs",
+                    "the job list",
+                    params={"filter": "latest", "per_page": "20"},
+                )
+            )
+            jobs = [
+                j
+                for j in listing.get("jobs") or []
+                if isinstance(j, dict) and isinstance(j.get("id"), int)
+            ]
+            if not jobs:
+                return None
+            job = next((j for j in jobs if j.get("conclusion") == "failure"), jobs[0])
+            raw = api.download(f"{target.repo_api}/actions/jobs/{job['id']}/logs")
+        except CIError:
+            logger.info("ci loop job log not read run=%s workflow_run=%s", self.run_id, number)
+            return None
+        text = _scrub(raw.decode("utf-8", errors="replace"), target.token)
+        return log_tail(text) or None
 
     def _find_run(self, api: _Api, workflow: str, branch: str, commit: str) -> int:
         while True:
@@ -1054,6 +1104,7 @@ def _stored(
         "totals": _totals(report.cases),
         "results": [r.as_json() for r in result.results[:200]],
         "actionable": [r.signature for r in result.actionable],
+        **({"log_tail": report.log_tail} if report.log_tail else {}),
     }
 
 
